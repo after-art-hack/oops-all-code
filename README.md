@@ -1,5 +1,7 @@
 # oops-all-code
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/after-art-hack/oops-all-code/blob/main/colab_studio.ipynb)
+
 > **현실 사진 → 컬러 에지 글리치 → 1-bit BSOD → 픽셀 기반 아스키/코드(형태 왜곡 스파이크) → 5종 AI 역사 대표 코드 피날레**
 >
 > 딥러닝/생성형 AI 없이 순수 2D 이미지프로세싱(**OpenCV + NumPy + Pillow**)만으로 작동하는 전시 영상·시퀀스 VFX 툴킷입니다.
@@ -10,7 +12,7 @@
 
 ### 환경 설치 (최초 1회, macOS / Windows / Linux 공통)
 ```bash
-git clone https://github.com/<YOUR_ORG>/oops-all-code.git
+git clone https://github.com/after-art-hack/oops-all-code.git
 cd oops-all-code
 pip install -r requirements.txt
 ```
