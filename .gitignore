@@ -1,0 +1,20 @@
+# Rendered outputs & large media
+outputs/
+*.mp4
+*.mov
+*.gif
+*.zip
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

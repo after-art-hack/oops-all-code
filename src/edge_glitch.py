@@ -1,0 +1,212 @@
+"""Edge-localized glitch engine for 1-bit BSOD masks and color edge glitching."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+
+def glitch_edge_maps(
+    density: np.ndarray,
+    edge_lock: np.ndarray,
+    strength: float = 0.65,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply aggressive edge-localized glitching to density and edge_lock maps.
+
+    Combines:
+      1. Edge-weighted localized horizontal scanline tearing (wires/poles fracture sideways)
+      2. Silhouette block jitter / databending (rectangular chunks shatter off edges)
+      3. Multi-tap directional edge ghosting (vibrating echo trails)
+      4. Edge-band 1-bit bit-rot sparks & dropout notches
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.0:
+        return density.copy(), edge_lock.copy()
+
+    h, w = edge_lock.shape
+    rng = np.random.default_rng(seed)
+
+    d_out = density.copy().astype(np.float32)
+    e_out = edge_lock.copy().astype(np.float32)
+
+    # 1. Edge-weighted localized scanline micro-tearing
+    row_weights = edge_lock.mean(axis=1) + 0.35 * density.mean(axis=1) + 1e-4
+    row_probs = row_weights / row_weights.sum()
+
+    num_slices = max(12, int((h / 10.0) * s))
+    max_shift = max(4, int(w * 0.032 * s))
+    for _ in range(num_slices):
+        y0 = int(rng.choice(h, p=row_probs))
+        bh = int(rng.integers(2, max(4, int(9 * s) + 2)))
+        y1 = min(h, y0 + bh)
+        shift = int(rng.integers(-max_shift, max_shift + 1))
+        if shift == 0:
+            shift = 3 if rng.random() < 0.5 else -3
+
+        # 65% localized segment tear (fractures specific wire/pylon span), 35% full-row tear
+        if rng.random() < 0.65:
+            row_edges = np.flatnonzero(e_out[y0:y1].max(axis=0) > 0.25)
+            if row_edges.size > 0:
+                cx = int(rng.choice(row_edges))
+                span = int(rng.integers(max(24, w // 12), max(48, w // 3)))
+                x0 = max(0, cx - span // 2)
+                x1 = min(w, x0 + span)
+                e_out[y0:y1, x0:x1] = np.roll(e_out[y0:y1, x0:x1], shift, axis=1)
+                d_out[y0:y1, x0:x1] = np.roll(d_out[y0:y1, x0:x1], shift, axis=1)
+                continue
+
+        e_out[y0:y1] = np.roll(e_out[y0:y1], shift, axis=1)
+        d_out[y0:y1] = np.roll(d_out[y0:y1], shift, axis=1)
+
+    # 2. Silhouette block jitter / databending around detected edges
+    edge_coords = np.argwhere(edge_lock > 0.30)
+    if edge_coords.shape[0] > 0:
+        num_blocks = max(25, int(140 * s))
+        for _ in range(num_blocks):
+            cy, cx = edge_coords[int(rng.integers(0, edge_coords.shape[0]))]
+            bh = int(rng.integers(2, max(4, int(11 * s) + 2)))
+            bw = int(rng.integers(5, max(10, int(28 * s) + 4)))
+            sy0 = max(0, min(h - bh, int(cy) - bh // 2))
+            sx0 = max(0, min(w - bw, int(cx) - bw // 2))
+
+            dx = int(rng.integers(-max(4, int(22 * s)), max(5, int(22 * s)) + 1))
+            dy = int(rng.integers(-max(2, int(6 * s)), max(3, int(6 * s)) + 1))
+            ty0 = max(0, min(h - bh, sy0 + dy))
+            tx0 = max(0, min(w - bw, sx0 + dx))
+
+            if rng.random() < 0.20:
+                # Corrupted dropout notch across edge
+                e_out[ty0 : ty0 + bh, tx0 : tx0 + bw] *= 0.15
+                d_out[ty0 : ty0 + bh, tx0 : tx0 + bw] *= 0.25
+            else:
+                # Displace/clone edge fragment
+                e_out[ty0 : ty0 + bh, tx0 : tx0 + bw] = np.maximum(
+                    e_out[ty0 : ty0 + bh, tx0 : tx0 + bw] * 0.4,
+                    edge_lock[sy0 : sy0 + bh, sx0 : sx0 + bw],
+                )
+                d_out[ty0 : ty0 + bh, tx0 : tx0 + bw] = np.maximum(
+                    d_out[ty0 : ty0 + bh, tx0 : tx0 + bw] * 0.5,
+                    density[sy0 : sy0 + bh, sx0 : sx0 + bw],
+                )
+
+    # 3. Multi-tap directional edge ghosting (echo trails)
+    tap1_x = max(2, int(round(5 * s)))
+    tap1_y = max(1, int(round(2 * s)))
+    tap2_x = -max(3, int(round(9 * s)))
+    tap2_y = -max(1, int(round(2 * s)))
+
+    echo1 = np.roll(np.roll(e_out, tap1_x, axis=1), tap1_y, axis=0)
+    echo2 = np.roll(np.roll(e_out, tap2_x, axis=1), tap2_y, axis=0)
+
+    # Modulate echoes with horizontal glitch bars so ghosting flickers organically
+    bar_mask = (rng.random((h, 1)) < (0.55 + 0.35 * s)).astype(np.float32)
+    e_ghost = np.maximum(echo1 * (0.55 * s), echo2 * (0.38 * s)) * bar_mask
+    d_out = np.clip(np.maximum(d_out, e_ghost * 0.88), 0.0, 1.0)
+    e_out = np.clip(np.maximum(e_out, e_ghost * 0.72), 0.0, 1.0)
+
+    # 4. Edge-band 1-bit bit-rot static sparks
+    k_band = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    edge_band = cv2.dilate((e_out > 0.28).astype(np.float32), k_band)
+    spark_on = (rng.random((h, w)) < (0.09 * s)) & (edge_band > 0.5)
+    spark_off = (rng.random((h, w)) < (0.07 * s)) & (e_out > 0.35)
+    d_out[spark_on] = np.clip(d_out[spark_on] + 0.65 * s, 0.0, 1.0)
+    e_out[spark_off] *= 0.25
+
+    return d_out.astype(np.float32), e_out.astype(np.float32)
+
+
+def apply_color_edge_glitch(
+    bgr: np.ndarray,
+    edge_lock: np.ndarray,
+    fg_mask: np.ndarray,
+    strength: float = 0.75,
+    seed: int = 42,
+) -> np.ndarray:
+    """Apply fabeuri-style sharp color edge glitching (Cyan/Magenta/Green RGB split + crisp edge blocks).
+
+    Preserves dark foreground core contrast (pylons, wires, foliage) and leaves smooth skies crisp,
+    while throwing sharp chromatic RGB echoes and micro-block artifacts tightly along detected edges.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.0:
+        return bgr.copy()
+
+    h, w = bgr.shape[:2]
+    rng = np.random.default_rng(seed + 77)
+    out = bgr.astype(np.float32).copy()
+
+    # Tight, crisp edge mask focused on actual sharp structures (not soft cloud halos)
+    k_tight = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    raw_edge = np.clip((edge_lock - 0.18) / 0.65, 0.0, 1.0)
+    edge_band = cv2.dilate((raw_edge > 0.25).astype(np.float32), k_tight)
+    edge_band_soft = cv2.GaussianBlur(edge_band, (0, 0), 0.9)
+
+    # 1. Localized sharp scanline micro-tearing strictly on edge strips
+    row_weights = raw_edge.mean(axis=1) + 1e-4
+    row_probs = row_weights / row_weights.sum()
+    num_slices = max(18, int((h / 7.5) * s))
+    max_shift = max(4, int(w * 0.022 * s))
+    for _ in range(num_slices):
+        y0 = int(rng.choice(h, p=row_probs))
+        bh = int(rng.integers(2, max(4, int(6 * s) + 2)))
+        y1 = min(h, y0 + bh)
+        shift = int(rng.integers(-max_shift, max_shift + 1))
+        if shift == 0:
+            shift = 3
+        band_slice = edge_band[y0:y1, :, None]
+        rolled = np.roll(out[y0:y1], shift, axis=1)
+        out[y0:y1] = out[y0:y1] * (1.0 - band_slice * 0.90) + rolled * (band_slice * 0.90)
+
+    # 2. Sharp multi-directional RGB channel separation (keeps dark edges dark, splits fringe hues)
+    dx = max(2, int(round(5 * s)))
+    dy = max(1, int(round(2 * s)))
+    b_ch = np.roll(np.roll(out[:, :, 0], -dx, axis=1), dy, axis=0)
+    g_ch = np.roll(np.roll(out[:, :, 1], max(1, dx // 2), axis=1), -dy, axis=0)
+    r_ch = np.roll(np.roll(out[:, :, 2], dx, axis=1), 0, axis=0)
+    rgb_split = np.stack([b_ch, g_ch, r_ch], axis=-1)
+
+    alpha_split = np.clip(edge_band_soft * (0.75 + 0.25 * s), 0.0, 0.95)[:, :, None]
+    out = out * (1.0 - alpha_split) + rgb_split * alpha_split
+
+    # 3. High-saturation Neon Green / Electric Blue / Magenta edge ghosts without washing out dark cores
+    e_sharp = (raw_edge > 0.28).astype(np.float32) * raw_edge
+    e_cyan = np.roll(np.roll(e_sharp, -dx, axis=1), dy, axis=0)
+    e_green = np.roll(np.roll(e_sharp, max(1, dx // 2), axis=1), -dy, axis=0)
+    e_mag = np.roll(np.roll(e_sharp, dx, axis=1), dy // 2, axis=0)
+
+    # Apply vibrant complementary color tinting strictly on shifted ghost edges (not washing white clouds)
+    ghost_b = np.clip(e_cyan * 0.9 + e_mag * 0.95 - e_green * 0.5, -0.5, 1.0)
+    ghost_g = np.clip(e_green * 1.1 + e_cyan * 0.55 - e_mag * 0.85, -0.8, 1.0)
+    ghost_r = np.clip(e_mag * 1.05 - e_cyan * 0.75 - e_green * 0.6, -0.8, 1.0)
+
+    gain = 155.0 * s
+    out[:, :, 0] = np.clip(out[:, :, 0] + ghost_b * gain, 0, 255)
+    out[:, :, 1] = np.clip(out[:, :, 1] + ghost_g * gain, 0, 255)
+    out[:, :, 2] = np.clip(out[:, :, 2] + ghost_r * gain, 0, 255)
+
+    # 4. Crisp pixelated micro-blocks & channel-swapped digital sparks hugging edges
+    edge_coords = np.argwhere(raw_edge > 0.32)
+    if edge_coords.shape[0] > 0:
+        num_blocks = max(45, int(220 * s))
+        for _ in range(num_blocks):
+            cy, cx = edge_coords[int(rng.integers(0, edge_coords.shape[0]))]
+            bh = int(rng.integers(2, max(4, int(7 * s) + 2)))
+            bw = int(rng.integers(3, max(7, int(15 * s) + 3)))
+            sy0 = max(0, min(h - bh, int(cy) - bh // 2))
+            sx0 = max(0, min(w - bw, int(cx) - bw // 2))
+
+            ox = int(rng.integers(-max(3, int(11 * s)), max(4, int(11 * s)) + 1))
+            oy = int(rng.integers(-max(2, int(5 * s)), max(3, int(5 * s)) + 1))
+            ty0 = max(0, min(h - bh, sy0 + oy))
+            tx0 = max(0, min(w - bw, sx0 + ox))
+
+            patch = out[sy0 : sy0 + bh, sx0 : sx0 + bw].copy()
+            roll_c = int(rng.integers(0, 3))
+            if roll_c > 0:
+                patch = np.roll(patch, roll_c, axis=2)
+            out[ty0 : ty0 + bh, tx0 : tx0 + bw] = (
+                out[ty0 : ty0 + bh, tx0 : tx0 + bw] * 0.15 + patch * 0.85
+            )
+
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
