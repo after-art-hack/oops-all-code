@@ -315,3 +315,157 @@ def inject_early_code_scatter(
                     draw.text((x0, y0), tok, fill=col, font=font)
 
     return cv2.cvtColor(np.asarray(canvas, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+
+
+def apply_restrained_macro_rgb(
+    bgr: np.ndarray,
+    macro_edges: np.ndarray,
+    subject_mask: np.ndarray | None = None,
+    strength: float = 0.60,
+    seed: int = 42,
+) -> np.ndarray:
+    """v14 Option A: Ultra-restrained 1-2px razor-sharp RGB separation ONLY on macro structural edges.
+
+    Completely eliminates brick-mortar noise, random rainbow blocks, and cheap glitch confetti:
+    85-92% of the warm photographic frame stays completely untouched while true structural contours
+    (subject silhouette, doorframe, window frames, porch beam) develop surgical 1-2px RGB fringes.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.0:
+        return bgr.copy()
+
+    h, w = bgr.shape[:2]
+    out = bgr.astype(np.float32).copy()
+
+    # Keep ONLY crisp dominant macro edges (weighted toward focal subject for 순서 2!)
+    edge_clean = np.clip((macro_edges.astype(np.float32) - 0.28) / 0.62, 0.0, 1.0)
+    if subject_mask is not None and subject_mask.shape[:2] == (h, w):
+        subj_w = 0.35 + 0.65 * np.clip(subject_mask.astype(np.float32), 0.0, 1.0)
+        edge_clean = np.clip(edge_clean * subj_w * 1.15, 0.0, 1.0)
+
+    k_thin = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    thin_band = cv2.dilate((edge_clean > 0.25).astype(np.float32), k_thin)
+    band_soft = cv2.GaussianBlur(thin_band, (0, 0), 0.75)
+
+    # Strictly 1-2px optical chromatic fringe (never smeared rainbow bars!)
+    dx = 1 if s < 0.55 else 2
+    b_ch = np.roll(out[:, :, 0], -dx, axis=1)
+    g_ch = out[:, :, 1]
+    r_ch = np.roll(out[:, :, 2], dx, axis=1)
+    rgb_split = np.stack([b_ch, g_ch, r_ch], axis=-1)
+
+    alpha = np.clip(band_soft * (0.38 + 0.42 * s), 0.0, 0.78)[:, :, None]
+    out = out * (1.0 - alpha) + rgb_split * alpha
+
+    # Subtle 2-3 micro horizontal 1px scanline shifts strictly inside high-subject/edge strips
+    rng = np.random.default_rng(seed + 7121)
+    row_energy = (edge_clean * thin_band).mean(axis=1)
+    if float(row_energy.max()) > 1e-4:
+        probs = (row_energy + 1e-5) / float((row_energy + 1e-5).sum())
+        num_micro = max(2, int(round(6 * s)))
+        for _ in range(num_micro):
+            y0 = int(rng.choice(h, p=probs))
+            bh = int(rng.integers(1, 3))
+            y1 = min(h, y0 + bh)
+            sh = int(rng.choice([-3, -2, 2, 3]))
+            mask_row = thin_band[y0:y1, :, None]
+            rolled = np.roll(out[y0:y1], sh, axis=1)
+            out[y0:y1] = out[y0:y1] * (1.0 - mask_row * 0.75) + rolled * (mask_row * 0.75)
+
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def carve_semantic_early_code(
+    bgr: np.ndarray,
+    subject_mask: np.ndarray,
+    macro_edges: np.ndarray,
+    motion_mask: np.ndarray | None = None,
+    intensity: float = 0.50,
+    cell_size: int = 9,
+    bg_hex: str = "#0132D5",
+    seed: int = 42,
+) -> np.ndarray:
+    """v14 Option A + 순서 2: Sub-surface `#0132D5` + pure-white 1-bit code carved along key elements.
+
+    Replaces cheap neon cyan/green/magenta sticker letters with restrained, architectural code
+    cavities that emerge FIRST on focal subjects & living motion (child/cat/swaying shadows),
+    then trace cleanly along dominant macro contours (doorframe/window/porch) — leaving 80-90%
+    of the warm brick wall & courtyard completely pure, unmarred film!
+    """
+    inten = float(np.clip(intensity, 0.0, 1.0))
+    if inten <= 0.0:
+        return bgr.copy()
+
+    h, w = bgr.shape[:2]
+    ch = max(8, int(cell_size))
+    cw = max(6, int(round(ch * 0.64)))
+    cols = max(1, w // cw)
+    rows = max(1, h // ch)
+    eh, ew = rows * ch, cols * cw
+
+    subj_g = subject_mask[:eh, :ew].reshape(rows, ch, cols, cw).mean(axis=(1, 3))
+    edge_g = macro_edges[:eh, :ew].reshape(rows, ch, cols, cw).max(axis=(1, 3))
+    if motion_mask is not None and motion_mask.shape[:2] == (h, w):
+        mot_g = motion_mask[:eh, :ew].reshape(rows, ch, cols, cw).mean(axis=(1, 3))
+    else:
+        mot_g = np.zeros_like(subj_g)
+
+    # 순서 2 (Subject-First priority):
+    # Low intensity (0.15..0.45) -> ONLY focal subject contours & living motion!
+    # Higher intensity (0.45..1.00) -> expands cleanly onto dominant architectural macro edges!
+    subj_hit = np.maximum(subj_g, mot_g * 1.15)
+    # Priority score per cell [0..1]
+    macro_weight = float(np.clip((inten - 0.25) / 0.75, 0.0, 0.70))
+    cell_prio = np.maximum(
+        subj_hit * (0.45 + 0.55 * (edge_g > 0.18).astype(np.float32)),
+        edge_g * macro_weight,
+    )
+
+    hex_clean = bg_hex.lstrip("#")
+    bg_rgb = (int(hex_clean[0:2], 16), int(hex_clean[2:4], 16), int(hex_clean[4:6], 16))
+    canvas = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), mode="RGB")
+    draw = ImageDraw.Draw(canvas)
+    draw.fontmode = "1"
+    font = load_monospace_font(max(9, int(round(ch * 1.02))))
+
+    rng = np.random.default_rng(seed + 7919)
+    # Crisp, clean technical code stream (no cartoonish neon colors!)
+    code_stream = "01::0x0132D5->ptr[mem]=NULL;def_sync(x,t):return(0xFF&bit);if_err:break;//0101"
+    n_st = len(code_stream)
+
+    # Strict threshold keeps total carved area tasteful (~3% early -> ~18% late bridge)
+    thresh = float(np.clip(0.76 - 0.44 * inten, 0.28, 0.74))
+
+    for r in range(rows):
+        y0 = r * ch
+        c = 0
+        while c < cols:
+            if float(cell_prio[r, c]) < thresh:
+                c += 1
+                continue
+            # Group contiguous active cells along a contour into a crisp 2-6 char carved `#0132D5` slit!
+            span_end = c + 1
+            max_span = int(rng.integers(2, 7))
+            while span_end < cols and (span_end - c) < max_span and float(cell_prio[r, span_end]) >= thresh * 0.80:
+                span_end += 1
+
+            # Deterministic subtle sparsity so seams breathe organically like real surface fractures
+            if rng.random() > (0.35 + 0.55 * inten):
+                c = span_end + 1
+                continue
+
+            x0 = c * cw
+            x1 = min(w, span_end * cw)
+            y1 = min(h, y0 + ch)
+            # Carve a razor-clean `#0132D5` sub-surface micro-cavity right into the contour pixels!
+            draw.rectangle([x0, y0, x1, y1], fill=bg_rgb)
+            # Write crisp pure chalk-white 1-bit code inside the carved BSOD blue seam!
+            seg_len = span_end - c
+            pos = (r * 19 + c * 7 + seed) % n_st
+            txt = (code_stream[pos:] + code_stream[:pos])[:seg_len]
+            # 85% pure chalk white, 15% soft pale ice-white (Option A: zero green/magenta confetti!)
+            col_rgb = (252, 254, 255) if (rng.random() < 0.85) else (205, 232, 255)
+            draw.text((x0 + 1, y0), txt, fill=col_rgb, font=font)
+            c = span_end + 1
+
+    return cv2.cvtColor(np.asarray(canvas, dtype=np.uint8), cv2.COLOR_RGB2BGR)

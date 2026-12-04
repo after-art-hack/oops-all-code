@@ -628,6 +628,35 @@ class TestBsodPipeline(unittest.TestCase):
         self.assertTrue(np.array_equal(push_seq[0], act3_full))
         self.assertTrue(np.all(push_seq[-1] == bg_bgr))
 
+    def test_v14_scene_anchors_restrained_early_code_and_level1_cap(self) -> None:
+        from src.edge_glitch import apply_restrained_macro_rgb, carve_semantic_early_code
+        from src.pixel_warp import apply_optical_flow_datamosh
+        from src.scene_anchors import extract_scene_anchors, select_semantic_spike_mask
+
+        uw = cv2.resize(self.sample, (360, 120), interpolation=cv2.INTER_AREA)
+        moved = uw.copy()
+        # Inject a clean localized moving subject patch
+        moved[50:80, 160:195] = np.clip(moved[50:80, 160:195].astype(np.int16) + 55, 0, 255).astype(np.uint8)
+        anc = extract_scene_anchors(moved, prev_bgr=uw, temporal_ref_bgr=uw)
+        self.assertEqual(anc.macro_edges.shape, (120, 360))
+        self.assertGreater(float(anc.motion_mask.max()), 0.3)
+
+        m = select_semantic_spike_mask(anc, max_area_ratio=0.14, mb=12, seed=42)
+        self.assertEqual(m.shape, (120, 360))
+        # Strict Level-1 area cap guarantee (< 22% even after tiny-grid rounding)
+        self.assertLessEqual(float(m.mean()), 0.22)
+        self.assertGreater(float(m.mean()), 0.02)
+
+        rgb_r = apply_restrained_macro_rgb(moved, anc.macro_edges, anc.subject_mask, strength=0.6, seed=42)
+        carved = carve_semantic_early_code(rgb_r, anc.subject_mask, anc.macro_edges, anc.motion_mask, intensity=0.5, seed=42)
+        self.assertFalse(np.array_equal(moved, carved))
+
+        dm = apply_optical_flow_datamosh(
+            carved, uw, strength=0.7, style="pixel-stretch", anchor_mask=m, preserve_natural_color=True, seed=42
+        )
+        # Pixels outside the Level-1 semantic mask must remain 100% byte-identical!
+        self.assertTrue(np.array_equal(dm[~m], carved[~m]))
+
 
 if __name__ == "__main__":
     unittest.main()

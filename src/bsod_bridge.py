@@ -6,7 +6,13 @@ import cv2
 import numpy as np
 
 from src.dither import apply_dither
-from src.edge_glitch import apply_color_edge_glitch, glitch_edge_maps, inject_early_code_scatter
+from src.edge_glitch import (
+    apply_color_edge_glitch,
+    apply_restrained_macro_rgb,
+    carve_semantic_early_code,
+    glitch_edge_maps,
+    inject_early_code_scatter,
+)
 from src.extractors import build_density_map
 from src.render import DEFAULT_BG_HEX, DEFAULT_FG_HEX, hex_to_bgr, render_bsod_duotone
 
@@ -104,6 +110,7 @@ def render_color_to_bsod_bridge(
     glow: float = 0.0,
     seed: int = 42,
     density_res=None,
+    anchors=None,
 ) -> np.ndarray:
     """Render a reality-preserving glitch bridge from Color Edge Glitch (0.0) to BSOD Chroma (1.0).
 
@@ -127,24 +134,44 @@ def render_color_to_bsod_bridge(
             threshold_bias=threshold_bias,
         )
 
-    # Exact Frame 2: Color Edge Glitch
-    stage2_bgr = apply_color_edge_glitch(
-        bgr=bgr,
-        edge_lock=density_res.edge_lock,
-        fg_mask=density_res.fg_mask,
-        strength=edge_glitch if edge_glitch > 0 else 0.75,
-        seed=seed,
-    )
+    # Exact Frame 2: Color Edge Glitch (v14 restrained macro-edge Option A when `anchors` is provided)
     ecs = float(np.clip(early_code_scatter, 0.0, 1.0))
-    if ecs > 0.0:
-        stage2_bgr = inject_early_code_scatter(
-            stage2_bgr,
-            edge_lock=density_res.edge_lock,
-            edge_code_prob=0.18 + 0.58 * ecs,
-            bg_code_prob=0.015 + 0.075 * ecs,
-            cell_size=ascii_cell,
+    if anchors is not None:
+        stage2_bgr = apply_restrained_macro_rgb(
+            bgr=bgr,
+            macro_edges=anchors.macro_edges,
+            subject_mask=anchors.subject_mask,
+            strength=edge_glitch if edge_glitch > 0 else 0.55,
             seed=seed,
         )
+        if ecs > 0.0:
+            stage2_bgr = carve_semantic_early_code(
+                stage2_bgr,
+                subject_mask=anchors.subject_mask,
+                macro_edges=anchors.macro_edges,
+                motion_mask=anchors.motion_mask,
+                intensity=ecs,
+                cell_size=ascii_cell,
+                bg_hex=bg_hex,
+                seed=seed,
+            )
+    else:
+        stage2_bgr = apply_color_edge_glitch(
+            bgr=bgr,
+            edge_lock=density_res.edge_lock,
+            fg_mask=density_res.fg_mask,
+            strength=edge_glitch if edge_glitch > 0 else 0.75,
+            seed=seed,
+        )
+        if ecs > 0.0:
+            stage2_bgr = inject_early_code_scatter(
+                stage2_bgr,
+                edge_lock=density_res.edge_lock,
+                edge_code_prob=0.18 + 0.58 * ecs,
+                bg_code_prob=0.015 + 0.075 * ecs,
+                cell_size=ascii_cell,
+                seed=seed,
+            )
     if t <= 0.0:
         return stage2_bgr
 
@@ -227,12 +254,20 @@ def render_color_to_bsod_bridge(
 
     # Combine priority field (lower value = snaps to BSOD earlier)
     fg_bias = 1.0 - np.clip(density_res.density, 0.0, 1.0)
-    macro_priority = (
-        0.38 * dist_norm
-        + 0.30 * block_map
-        + 0.24 * local_band
-        + 0.08 * fg_bias
-    ).astype(np.float32)
+    if anchors is not None:
+        # v14 순서 2: Subject-First semantic wavefront expansion (child/cat/motion -> frames -> outer wall!)
+        macro_priority = (
+            0.62 * anchors.wavefront_seed
+            + 0.24 * block_map
+            + 0.14 * local_band
+        ).astype(np.float32)
+    else:
+        macro_priority = (
+            0.38 * dist_norm
+            + 0.30 * block_map
+            + 0.24 * local_band
+            + 0.08 * fg_bias
+        ).astype(np.float32)
     priority = (0.91 * macro_priority + 0.09 * bayer_map).astype(np.float32)
 
     # Ease-in coverage curve: preserves reality vividly at low t (0.15 -> ~4%, 0.30 -> ~12%, 0.55 -> ~35%)

@@ -35,6 +35,7 @@ from src.pixel_warp import (
     compute_optical_flow,
 )
 from src.render import DEFAULT_BG_HEX, hex_to_bgr
+from src.scene_anchors import SceneAnchors, extract_scene_anchors, select_semantic_spike_mask
 from src.terminal_push_finale import render_inherited_cursor_push_sequence
 from src.vscode_finale import render_bsod_code_finale
 
@@ -407,14 +408,24 @@ def render_video_vfx_sequence(
     last_flow: np.ndarray | None = None
     alpha_ema = 0.65
 
+    # Temporal reference frame for locked-camera living-motion extraction (swaying leaf shadows / subject!)
+    temporal_ref_bgr = overlap_src[0]
+    ema_macro_edges: np.ndarray | None = None
+    ema_motion: np.ndarray | None = None
+    ema_subject: np.ndarray | None = None
+    last_anchors: SceneAnchors | None = None
+
     # =========================================================================
     # ACT 1: Live Video 2.0s Overlap (T - overlap_sec -> T, Fixed Camera)
     # =========================================================================
     a_end = max(3, int(round(n_ov * 0.21)))
     c_end = max(a_end + 2, int(round(n_ov * 0.33)))
-    b_len = max(4, int(round(n_ov * 0.17)))  # ~8 frames @ 24fps (0.33s readable B spike!)
+    b_len = max(4, int(round(n_ov * 0.15)))  # ~7 frames @ 24fps (crisp Level-1 non-recursive shock!)
     b_end = min(n_ov - 6, c_end + b_len)
-    spike_ranges.append((c_end, b_end, "Shock1_B_PixelStretch"))
+    spike_ranges.append((c_end, b_end, "Shock1_B_Surgical"))
+
+    shock1_anchor: np.ndarray | None = None
+    shock1_mask: np.ndarray | None = None
 
     for i in range(n_ov):
         curr_src = overlap_src[i]
@@ -441,195 +452,232 @@ def render_video_vfx_sequence(
             fg_mask=ema_fg.astype(np.float32),
         )
 
+        # Extract texture-free macro edges, living motion & Subject-First anchors (v14 Option A + 순서 2!)
+        raw_anc = extract_scene_anchors(
+            curr_src,
+            prev_bgr=overlap_src[i - 1] if i > 0 else None,
+            temporal_ref_bgr=temporal_ref_bgr,
+            flow=flow_i,
+        )
+        if ema_macro_edges is None:
+            ema_macro_edges = raw_anc.macro_edges.copy()
+            ema_motion = raw_anc.motion_mask.copy()
+            ema_subject = raw_anc.subject_mask.copy()
+        else:
+            ema_macro_edges = 0.70 * raw_anc.macro_edges + 0.30 * ema_macro_edges
+            ema_motion = 0.60 * raw_anc.motion_mask + 0.40 * ema_motion
+            ema_subject = 0.70 * raw_anc.subject_mask + 0.30 * ema_subject
+
+        smooth_anchors = SceneAnchors(
+            macro_edges=ema_macro_edges.astype(np.float32),
+            motion_mask=ema_motion.astype(np.float32),
+            subject_mask=ema_subject.astype(np.float32),
+            subject_edges=raw_anc.subject_edges,
+            wavefront_seed=raw_anc.wavefront_seed,
+        )
+        last_anchors = smooth_anchors
+
         if i < a_end:
             phase = "Act1_A_rgb_split"
             t_loc = i / max(1, a_end - 1)
             frame = render_color_to_bsod_bridge(
                 curr_src,
-                transition=0.04 + 0.10 * t_loc,
+                transition=0.02 + 0.06 * t_loc,
                 preset=preset,
-                edge_glitch=0.45 + 0.25 * t_loc,
+                edge_glitch=0.35 + 0.25 * t_loc,
                 early_code_scatter=0.0,
                 ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
+                anchors=smooth_anchors,
             )
-            lbl = f"F{i+1:03d} Act1-A: RGB Split"
+            lbl = f"F{i+1:03d} Act1-A: Macro RGB"
 
         elif i < c_end:
             phase = "Act1_C_snap_back"
             frame = render_color_to_bsod_bridge(
                 curr_src,
-                transition=0.02,
+                transition=0.0,
                 preset=preset,
-                edge_glitch=0.28,
+                edge_glitch=0.20,
                 early_code_scatter=0.0,
                 ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
+                anchors=smooth_anchors,
             )
             lbl = f"F{i+1:03d} Act1-C: Snap Back"
 
         elif i < b_end:
-            # Stage-matched Shock 1: reality stays ~78-84% intact; ONLY localized edge zones & narrow
-            # pockets tear with RGB + BSOD edge cracks + localized B (pixel-stretch) / Datamosh!
+            # v14 Level 1 NON-RECURSIVE Shock 1: 86-90% warm film intact! ONLY 12-14% focal subject/motion
+            # semantic zone experiences clean true-color P-frame macroblock drag (zero rainbow explosion!)
             phase = "Act1_B_spike_pixel_stretch"
             k_sp = i - c_end
-            s_val = _bell_curve(k_sp, b_end - c_end, lo=0.42, hi=0.74)
+            if shock1_anchor is None:
+                shock1_anchor = prev_rendered.copy() if prev_rendered is not None else curr_src.copy()
+                shock1_mask = select_semantic_spike_mask(smooth_anchors, max_area_ratio=0.13, mb=16, seed=seed + 101)
+            bell_u = _bell_curve(k_sp, b_end - c_end, lo=0.0, hi=1.0)
+            s_val = 0.28 + 0.44 * bell_u
             stage_f = render_color_to_bsod_bridge(
                 curr_src,
-                transition=0.14 + 0.14 * _bell_curve(k_sp, b_end - c_end, lo=0.0, hi=1.0),
+                transition=0.04 + 0.08 * bell_u,
                 preset=preset,
-                edge_glitch=0.86,
-                early_code_scatter=0.0,
+                edge_glitch=0.55 + 0.20 * bell_u,
+                early_code_scatter=0.12 * bell_u,
                 ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
-                seed=seed + i * 19,
+                seed=seed_i,
                 density_res=smooth_dens,
+                anchors=smooth_anchors,
             )
             if use_datamosh:
                 frame = apply_optical_flow_datamosh(
                     stage_f,
-                    prev_rendered,
+                    shock1_anchor,
                     flow=flow_i,
                     strength=s_val,
                     style="pixel-stretch",
-                    edge_lock=smooth_dens.edge_lock,
-                    locality=0.25,
+                    anchor_mask=shock1_mask,
+                    preserve_natural_color=True,
                     bg_hex=bg_hex,
-                    seed=seed + i * 19,
+                    seed=seed + 190 + (k_sp // 2) * 11,
                 )
             else:
                 frame = apply_localized_warp(
                     stage_f,
                     strength=s_val,
                     style="pixel-stretch",
-                    edge_lock=smooth_dens.edge_lock,
-                    locality=0.25,
+                    anchor_mask=shock1_mask,
                     bg_hex=bg_hex,
-                    seed=seed + i * 19,
+                    seed=seed + 190 + (k_sp // 2) * 11,
                 )
-            lbl = f"F{i+1:03d} Act1-B: LocalSpike ({'DM' if use_datamosh else 'NoDM'})"
+            lbl = f"F{i+1:03d} Act1-B: Surgical ({'DM' if use_datamosh else 'NoDM'})"
 
         else:
             phase = "Act1_D_rgb_early_code"
             t_loc = (i - b_end) / max(1, (n_ov - b_end) - 1)
             frame = render_color_to_bsod_bridge(
                 curr_src,
-                transition=0.10 + 0.28 * t_loc,
+                transition=0.06 + 0.28 * (t_loc ** 1.15),
                 preset=preset,
-                edge_glitch=0.66 + 0.24 * t_loc,
-                early_code_scatter=0.18 + 0.54 * t_loc,
+                edge_glitch=0.52 + 0.28 * t_loc,
+                early_code_scatter=0.18 + 0.56 * t_loc,
                 ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
+                anchors=smooth_anchors,
             )
-            lbl = f"F{i+1:03d} Act1-D: RGB+Code {int(round(t_loc*100))}%"
+            lbl = f"F{i+1:03d} Act1-D: Subj+Code {int(round(t_loc*100))}%"
 
-        prev_rendered = frame
+        # Never feed distorted Shock 1 frame recursively into next frame!
+        if phase != "Act1_B_spike_pixel_stretch":
+            prev_rendered = frame
         vfx_frames.append(frame)
         vfx_labels.append(lbl)
         timeline_entries.append({"frame": len(vfx_frames), "phase": phase, "datamosh": bool(use_datamosh)})
 
-    # Cache final real video frame & smoothed density maps for unbroken Act 2 -> Act 3 -> Act 4!
+    # Cache final real video frame & smoothed density/anchor maps for unbroken Act 2 -> Act 3 -> Act 4!
     final_src = overlap_src[-1]
     final_dens = DensityResult(
         density=ema_density.astype(np.float32),
         edge_lock=ema_edge.astype(np.float32),
         fg_mask=ema_fg.astype(np.float32),
     )
-    # Core importance mask for 4-layer burning-ash peel (foreground subjects + crisp edges linger last!)
-    core_mask = np.clip(0.55 * final_dens.edge_lock + 0.45 * final_dens.fg_mask, 0.0, 1.0)
+    final_anchors = last_anchors or extract_scene_anchors(final_src)
+    # Core importance mask for 4-layer burning-ash peel (foreground subjects + macro contours linger last!)
+    core_mask = np.clip(0.45 * final_dens.edge_lock + 0.30 * final_dens.fg_mask + 0.25 * final_anchors.subject_mask, 0.0, 1.0)
 
     # =========================================================================
     # ACT 2: Gradual BSOD Takeover & Ultra-Fine-Grained In-Place Pixel Code-ification
     # =========================================================================
-    # If `finale_frames` is passed (fast unit-test override), scale Act 2/3 cleanly too
     test_compact = finale_frames is not None and finale_frames < 40
-    n_f_bridge = 4 if test_compact else max(6, int(round(10 * dscale)))
-    n_e_spike = 4 if test_compact else max(6, int(round(10 * dscale)))
+    n_f_bridge = 4 if test_compact else max(6, int(round(12 * dscale)))
+    n_e_spike = 4 if test_compact else max(5, int(round(8 * dscale)))
     n_bsod_lock = 3 if test_compact else max(4, int(round(8 * dscale)))
     n_pix_code = 10 if test_compact else max(20, int(round(56 * dscale)))
 
-    # 2A. Deep Bridge Climb (Frame F: transition 0.40 -> 0.86, heavy edge/bg code)
+    # 2A. Deep Bridge Climb (Frame F: Subject-First wavefront transition 0.36 -> 0.84)
     for k in range(n_f_bridge):
         u = k / max(1, n_f_bridge - 1)
         seed_k = seed + 300 + (k // 2) * 7
         frame = render_color_to_bsod_bridge(
             final_src,
-            transition=0.40 + 0.46 * u,
+            transition=0.36 + 0.48 * u,
             preset=preset,
-            edge_glitch=0.84 + 0.14 * u,
-            early_code_scatter=0.74 + 0.26 * u,
+            edge_glitch=0.76 + 0.16 * u,
+            early_code_scatter=0.72 + 0.26 * u,
             ascii_cell=ascii_cell,
             bg_hex=bg_hex,
             seed=seed_k,
             density_res=final_dens,
+            anchors=final_anchors,
         )
         prev_rendered = frame
         vfx_frames.append(frame)
         vfx_labels.append(f"F{len(vfx_frames):03d} Act2-F: Bridge {int(round(u*100))}%")
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_F_deep_bridge"})
 
-    # 2B. Stage-Matched Shock 2 — Frame E (1-bit BSOD Bridge + localized edge D slit-shatter, NO premature full-screen ASCII!)
+    # 2B. v14 Level 1 NON-RECURSIVE Shock 2 — 1-Bit BSOD Bridge Stage (strictly 15% semantic zone!)
     e_sp_start = len(vfx_frames)
+    shock2_anchor = prev_rendered.copy() if prev_rendered is not None else vfx_frames[-1].copy()
+    shock2_mask = select_semantic_spike_mask(final_anchors, max_area_ratio=0.15, mb=16, seed=seed + 202)
     for k in range(n_e_spike):
         bell_u = _bell_curve(k, n_e_spike, lo=0.0, hi=1.0)
-        s_val = 0.46 + 0.34 * bell_u
+        s_val = 0.32 + 0.46 * bell_u
         bridge_sp = render_color_to_bsod_bridge(
             final_src,
-            transition=0.84 + 0.12 * bell_u,
+            transition=0.84 + 0.10 * bell_u,
             preset=preset,
-            edge_glitch=0.94,
-            early_code_scatter=0.82,
+            edge_glitch=0.88,
+            early_code_scatter=0.85,
             ascii_cell=ascii_cell,
             bg_hex=bg_hex,
             seed=seed + 550 + (k // 2) * 13,
             density_res=final_dens,
+            anchors=final_anchors,
         )
         if use_datamosh:
             frame = apply_optical_flow_datamosh(
                 bridge_sp,
-                prev_rendered,
+                shock2_anchor,
                 flow=last_flow,
                 strength=s_val,
                 style="slit-shatter",
-                edge_lock=final_dens.edge_lock,
-                locality=0.34,
+                anchor_mask=shock2_mask,
+                preserve_natural_color=False,
                 bg_hex=bg_hex,
-                seed=seed + 550 + k * 13,
+                seed=seed + 550 + (k // 2) * 13,
             )
         else:
             frame = apply_localized_warp(
                 bridge_sp,
                 strength=s_val,
                 style="slit-shatter",
-                edge_lock=final_dens.edge_lock,
-                locality=0.34,
+                anchor_mask=shock2_mask,
                 bg_hex=bg_hex,
-                seed=seed + 550 + k * 13,
+                seed=seed + 550 + (k // 2) * 13,
             )
-        prev_rendered = frame
         vfx_frames.append(frame)
-        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: 1BitSpike ({'DM' if use_datamosh else 'NoDM'})")
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: 1BitLocal ({'DM' if use_datamosh else 'NoDM'})")
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_E_spike_slit_shatter", "datamosh": bool(use_datamosh)})
-    spike_ranges.append((e_sp_start, len(vfx_frames), "Shock2_E_SlitShatter"))
+    spike_ranges.append((e_sp_start, len(vfx_frames), "Shock2_E_Surgical"))
 
-    # 2C. Full BSOD Chroma Lock (transition 0.90 -> 1.00)
+    # 2C. Full BSOD Chroma Lock (transition 0.88 -> 1.00)
     for k in range(n_bsod_lock):
         u = k / max(1, n_bsod_lock - 1)
         frame = render_color_to_bsod_bridge(
             final_src,
-            transition=0.90 + 0.10 * u,
+            transition=0.88 + 0.12 * u,
             preset=preset,
-            edge_glitch=0.88,
+            edge_glitch=0.86,
             early_code_scatter=0.0,
             bg_hex=bg_hex,
             seed=seed + 700 + (k // 2) * 7,
             density_res=final_dens,
+            anchors=final_anchors,
         )
         prev_rendered = frame
         vfx_frames.append(frame)
@@ -637,13 +685,12 @@ def render_video_vfx_sequence(
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_bsod_lock"})
 
     # 2D. Ultra-Fine-Grained In-Place Pixel Code-ification (code_level: 0.04 -> 1.00, void_fill: 0.00 -> 0.85)
-    # Includes 1 sustained 10-frame B/D distortion wave in the middle, then snaps cleanly back into code!
+    # Includes 1 NON-RECURSIVE Level-1 (16% area cap) B/D wave in the middle!
     wave_lo = int(round(n_pix_code * 0.46))
-    wave_hi = min(n_pix_code - 3, wave_lo + (3 if test_compact else max(6, int(round(10 * dscale)))))
+    wave_hi = min(n_pix_code - 3, wave_lo + (3 if test_compact else max(5, int(round(8 * dscale)))))
     w_sp_start = len(vfx_frames) + wave_lo
-    spike_ranges.append((w_sp_start, w_sp_start + (wave_hi - wave_lo), "Shock3_MidCode_BD_Wave"))
+    spike_ranges.append((w_sp_start, w_sp_start + (wave_hi - wave_lo), "Shock3_MidCode_Surgical"))
 
-    # Keep a clean BSOD base for crisp deterministic pixel-ASCII progression
     clean_bsod = render_color_to_bsod_bridge(
         final_src,
         transition=1.0,
@@ -652,19 +699,24 @@ def render_video_vfx_sequence(
         bg_hex=bg_hex,
         seed=seed + 801,
         density_res=final_dens,
+        anchors=final_anchors,
     )
     last_code_frame = clean_bsod
+    shock3_anchor: np.ndarray | None = None
+    shock3_mask = select_semantic_spike_mask(final_anchors, max_area_ratio=0.16, mb=16, seed=seed + 303)
+
     for k in range(n_pix_code):
         u = k / max(1, n_pix_code - 1)
         code_lvl = 0.04 + 0.96 * u
         v_fill = float(np.clip((u - 0.18) / 0.82, 0.0, 1.0)) * 0.85
-        # 12Hz hold on glyph RNG so code cells evolve organically without frantic 24Hz strobing
         seed_k = seed + 900 + (k // 2) * 5
 
         if wave_lo <= k < wave_hi:
             wk = k - wave_lo
             wlen = wave_hi - wave_lo
-            s_val = _bell_curve(wk, wlen, lo=0.40, hi=0.76)
+            if shock3_anchor is None:
+                shock3_anchor = prev_rendered.copy() if prev_rendered is not None else last_code_frame.copy()
+            s_val = _bell_curve(wk, wlen, lo=0.30, hi=0.72)
             w_style = "pixel-stretch" if wk < (wlen // 2) else "slit-shatter"
             raw_code, _ = pixel_bsod_to_code_ascii(
                 clean_bsod,
@@ -677,24 +729,23 @@ def render_video_vfx_sequence(
             if use_datamosh:
                 frame = apply_optical_flow_datamosh(
                     raw_code,
-                    prev_rendered,
+                    shock3_anchor,
                     flow=last_flow,
                     strength=s_val,
                     style=w_style,
-                    edge_lock=final_dens.edge_lock,
-                    locality=0.38,
+                    anchor_mask=shock3_mask,
+                    preserve_natural_color=False,
                     bg_hex=bg_hex,
-                    seed=seed + 1100 + wk * 17,
+                    seed=seed + 1100 + (wk // 2) * 17,
                 )
             else:
                 frame = apply_localized_warp(
                     raw_code,
                     strength=s_val,
                     style=w_style,
-                    edge_lock=final_dens.edge_lock,
-                    locality=0.38,
+                    anchor_mask=shock3_mask,
                     bg_hex=bg_hex,
-                    seed=seed + 1100 + wk * 17,
+                    seed=seed + 1100 + (wk // 2) * 17,
                 )
             phase = "Act2_mid_code_BD_wave"
             lbl = f"F{len(vfx_frames)+1:03d} Act2: LocalWave ({'DM' if use_datamosh else 'NoDM'})"
@@ -709,9 +760,9 @@ def render_video_vfx_sequence(
             )
             phase = "Act2_pixel_code_ramp"
             lbl = f"F{len(vfx_frames)+1:03d} Act2: Code {int(round(code_lvl*100))}%"
+            prev_rendered = frame
 
         last_code_frame = frame
-        prev_rendered = frame
         vfx_frames.append(frame)
         vfx_labels.append(lbl)
         timeline_entries.append({"frame": len(vfx_frames), "phase": phase, "code_level": round(code_lvl, 3)})
@@ -724,7 +775,6 @@ def render_video_vfx_sequence(
     act3_final = act3_base
     for k in range(n_act3):
         cov = (k + 1) / float(n_act3)
-        # Fixed base seed so monotonic reveal mask expands cleanly without jumping!
         frame = render_bsod_code_finale(
             ghost_bgr=act3_base,
             preset=ai_era,
@@ -744,36 +794,37 @@ def render_video_vfx_sequence(
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act3_ai_code_takeover", "coverage": round(cov, 3)})
 
     # =========================================================================
-    # ACT 3 -> ACT 4 BREATH (`calm` stillness OR `spike` final tremor)
+    # ACT 3 -> ACT 4 BREATH (`calm` stillness OR `spike` non-recursive final tremor)
     # =========================================================================
     n_breath = 4 if test_compact else max(8, int(round(14 * dscale)))
     if pre_finale_breath == "spike":
         n_sp = max(2, int(round(n_breath * 0.58)))
         b4_start = len(vfx_frames)
+        shock4_anchor = act3_final.copy()
+        shock4_mask = select_semantic_spike_mask(final_anchors, max_area_ratio=0.16, mb=16, seed=seed + 404)
         for k in range(n_breath):
             if k < n_sp:
-                s_val = _bell_curve(k, n_sp, lo=0.45, hi=0.86)
+                s_val = _bell_curve(k, n_sp, lo=0.32, hi=0.74)
                 if use_datamosh:
                     frame = apply_optical_flow_datamosh(
                         act3_final,
-                        prev_rendered,
+                        shock4_anchor,
                         flow=last_flow,
                         strength=s_val,
                         style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
-                        edge_lock=final_dens.edge_lock,
-                        locality=0.36,
+                        anchor_mask=shock4_mask,
+                        preserve_natural_color=False,
                         bg_hex=bg_hex,
-                        seed=seed + 1700 + k * 19,
+                        seed=seed + 1700 + (k // 2) * 19,
                     )
                 else:
                     frame = apply_localized_warp(
                         act3_final,
                         strength=s_val,
                         style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
-                        edge_lock=final_dens.edge_lock,
-                        locality=0.36,
+                        anchor_mask=shock4_mask,
                         bg_hex=bg_hex,
-                        seed=seed + 1700 + k * 19,
+                        seed=seed + 1700 + (k // 2) * 19,
                     )
                 lbl = f"F{len(vfx_frames)+1:03d} Breath: Final Spike"
             else:
