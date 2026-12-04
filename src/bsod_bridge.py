@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from src.dither import apply_dither
-from src.edge_glitch import apply_color_edge_glitch, glitch_edge_maps
+from src.edge_glitch import apply_color_edge_glitch, glitch_edge_maps, inject_early_code_scatter
 from src.extractors import build_density_map
 from src.render import DEFAULT_BG_HEX, DEFAULT_FG_HEX, hex_to_bgr, render_bsod_duotone
 
@@ -96,11 +96,14 @@ def render_color_to_bsod_bridge(
     edge_lock_threshold: float = 0.48,
     edge_glitch: float = 0.85,
     edge_chroma: float = 0.85,
+    early_code_scatter: float = 0.0,
+    ascii_cell: int = 10,
     bg_hex: str = DEFAULT_BG_HEX,
     fg_hex: str = DEFAULT_FG_HEX,
     chromatic_shift: int = 1,
     glow: float = 0.0,
     seed: int = 42,
+    density_res=None,
 ) -> np.ndarray:
     """Render a reality-preserving glitch bridge from Color Edge Glitch (0.0) to BSOD Chroma (1.0).
 
@@ -116,12 +119,13 @@ def render_color_to_bsod_bridge(
     """
     t = float(np.clip(transition, 0.0, 1.0))
 
-    density_res = build_density_map(
-        bgr,
-        preset=preset,
-        detail_boost=detail_boost,
-        threshold_bias=threshold_bias,
-    )
+    if density_res is None:
+        density_res = build_density_map(
+            bgr,
+            preset=preset,
+            detail_boost=detail_boost,
+            threshold_bias=threshold_bias,
+        )
 
     # Exact Frame 2: Color Edge Glitch
     stage2_bgr = apply_color_edge_glitch(
@@ -131,6 +135,16 @@ def render_color_to_bsod_bridge(
         strength=edge_glitch if edge_glitch > 0 else 0.75,
         seed=seed,
     )
+    ecs = float(np.clip(early_code_scatter, 0.0, 1.0))
+    if ecs > 0.0:
+        stage2_bgr = inject_early_code_scatter(
+            stage2_bgr,
+            edge_lock=density_res.edge_lock,
+            edge_code_prob=0.18 + 0.58 * ecs,
+            bg_code_prob=0.015 + 0.075 * ecs,
+            cell_size=ascii_cell,
+            seed=seed,
+        )
     if t <= 0.0:
         return stage2_bgr
 

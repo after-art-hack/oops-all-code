@@ -3,8 +3,9 @@
 
 Run:
   python3 app.py
-Then open http://127.0.0.1:7860 in your browser to drag & drop an image, choose any of the 5
-exhibition pieces & warp spike styles, and preview/download MP4, GIF, and 24-frame contact sheets.
+Then open http://127.0.0.1:7860 in your browser to drag & drop a video (.mp4/.mov) or photo (.jpg/.png),
+choose Candidate A (Flying Code Particles) vs Candidate B (Live Cursor Newline Push + Blue Spikes),
+pick Finale #1 (stream-tear) or #5 (radial-dissolve), and toggle Optical-Flow Datamosh ON/OFF.
 """
 
 from __future__ import annotations
@@ -16,16 +17,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
-import time
 import urllib.parse
 import uuid
 import webbrowser
-import zipfile
-import cv2
-import numpy as np
 
-from render import EXHIBITION_PIECES, resolve_piece_config
-from src.sequence_render import render_full_sequence
+from render import EXHIBITION_PIECES
+from src.video_pipeline import V12_ENDINGS, V12_FINALE_LAYOUTS, render_video_vfx_sequence
 
 
 JOBS_ROOT = Path(__file__).resolve().parent / "outputs" / "_studio_jobs"
@@ -38,30 +35,27 @@ INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>oops-all-code Studio</title>
+<title>oops-all-code Studio (v12)</title>
 <style>
   :root { --bg:#07123a; --panel:#0d1c54; --bsod:#0132d5; --cyan:#5ef2ff; --text:#eef4ff; --muted:#9fb4e8; }
   * { box-sizing:border-box; }
   body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--bg); color:var(--text); }
-  header { padding:20px 28px; background:var(--bsod); border-bottom:2px solid var(--cyan); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
+  header { padding:18px 28px; background:var(--bsod); border-bottom:2px solid var(--cyan); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
   header h1 { margin:0; font-size:20px; letter-spacing:0.5px; }
   header span { font-size:12px; color:#d8e6ff; }
-  main { max-width:1160px; margin:24px auto; padding:0 20px 48px; display:grid; grid-template-columns:380px 1fr; gap:20px; }
+  main { max-width:1180px; margin:24px auto; padding:0 20px 48px; display:grid; grid-template-columns:390px 1fr; gap:20px; }
   @media (max-width: 900px) { main { grid-template-columns:1fr; } }
   .card { background:var(--panel); border:1px solid #29469e; border-radius:10px; padding:18px; }
   label { display:block; font-size:12px; color:var(--cyan); margin:12px 0 5px; font-weight:700; }
   select, input[type=number] { width:100%; padding:9px 10px; border-radius:6px; border:1px solid #3c5ec4; background:#07123a; color:#fff; font-family:inherit; font-size:13px; }
   .drop { border:2px dashed var(--cyan); border-radius:8px; padding:18px; text-align:center; cursor:pointer; background:#081648; transition:0.15s; }
   .drop:hover { background:#0c2066; }
-  .drop img { max-width:100%; max-height:160px; margin-top:10px; border-radius:4px; display:none; }
+  .drop img { max-width:100%; max-height:150px; margin-top:10px; border-radius:4px; display:none; }
   .row2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
   button { width:100%; margin-top:16px; padding:12px; border:none; border-radius:6px; background:var(--bsod); color:#fff; font-family:inherit; font-size:14px; font-weight:700; cursor:pointer; border:1px solid var(--cyan); }
   button:hover:not(:disabled) { background:#1144ee; }
   button:disabled { opacity:0.5; cursor:wait; }
-  .progress { margin-top:14px; display:none; }
-  .bar-bg { height:10px; background:#060e2c; border-radius:99px; overflow:hidden; border:1px solid #3151b8; }
-  .bar-fill { height:100%; width:0%; background:linear-gradient(90deg, #0132d5, #5ef2ff); transition:width 0.2s; }
-  .status { font-size:12px; color:var(--muted); margin-top:6px; min-height:18px; }
+  .status { font-size:12px; color:var(--muted); margin-top:10px; min-height:20px; }
   .downloads { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
   .btn-dl { display:inline-block; padding:8px 12px; background:#0132d5; color:#fff; text-decoration:none; border-radius:6px; border:1px solid var(--cyan); font-size:12px; font-weight:700; }
   .btn-dl:hover { background:#1849f2; }
@@ -74,189 +68,173 @@ INDEX_HTML = """<!doctype html>
 </head>
 <body>
 <header>
-  <h1>oops-all-code // GLITCH STUDIO</h1>
-  <span>Pure 2D OpenCV/NumPy/Pillow &middot; 5 Exhibition Finales &times; 5 Warp Spikes</span>
+  <h1>oops-all-code // v12 VIDEO STUDIO</h1>
+  <span>24fps 2.0s Video Overlap &middot; B/D Optical-Flow Datamosh &middot; Candidate A &amp; B Finales</span>
 </header>
 <main>
   <section class="card">
     <div id="drop" class="drop" onclick="document.getElementById('fileIn').click()">
-      <div id="dropText">여기를 클릭하거나 사진을 드래그&amp;드롭 (.jpg / .png)</div>
+      <div id="dropText">클릭 또는 드래그&amp;드롭: 영상 (.mp4/.mov) 또는 사진 (.jpg/.png)</div>
       <img id="previewIn" alt="preview" />
-      <input id="fileIn" type="file" accept="image/*" style="display:none" />
+      <input id="fileIn" type="file" accept="video/*,image/*" style="display:none" />
     </div>
 
-    <label for="piece">전시 피날레 바리에이션 (5종 AI 이론 &times; 공간 배치)</label>
-    <select id="piece">
-      <option value="1">1. Genesis (1943-57 Perceptron) [stream-tear]</option>
-      <option value="2">2. Backprop (1986 역전파) [edge-cascade]</option>
-      <option value="3">3. CNN-ResNet (1998-2015) [block-patch]</option>
-      <option value="4" selected>4. Transformer (2017 Attention) [diagonal-matrix]</option>
-      <option value="5">5. Diffusion DDPM (2020) [radial-dissolve]</option>
+    <label for="ending">최종 피날레 엔딩 후보 (Candidate A vs B)</label>
+    <select id="ending">
+      <option value="particle" selected>Candidate A: 3-Layer 파티클 코드 승천 -> 블루스크린 (#0132D5)</option>
+      <option value="cursor-push">Candidate B: 라이브 커서 줄바꿈 밀어내기 + 블루 신호잡음 스파이크</option>
     </select>
 
-    <label for="warpStyle">형태 왜곡 스파이크 스타일 (5종)</label>
-    <select id="warpStyle">
-      <option value="auto" selected>auto (구간별 전체 스타일 자동 혼합 — 추천)</option>
-      <option value="combo">combo (파형+스트릭+볼텍스 하이브리드)</option>
-      <option value="wave-shear">wave-shear (CRT 싱크 로스 S자 파형 굴곡)</option>
-      <option value="pixel-stretch">pixel-stretch (데이터모싱/픽셀소트 스트릭)</option>
-      <option value="vortex-buckle">vortex-buckle (국소 소용돌이/핀치+블록)</option>
-      <option value="slit-shatter">slit-shatter (슬릿스캔 계단 파편화)</option>
+    <label for="finale">피날레 코드 레이아웃 (회의 확정 2종)</label>
+    <select id="finale">
+      <option value="stream-tear" selected>1번: stream-tear (Genesis 코드 스트림, 크로스선 없음)</option>
+      <option value="radial-dissolve">5번: radial-dissolve (Diffusion 방사형 침전, 크로스선 없음)</option>
     </select>
 
     <div class="row2">
       <div>
-        <label for="preset">사진 톤 프리셋</label>
+        <label for="datamosh">B/D 데이터모쉬 비교 토글</label>
+        <select id="datamosh">
+          <option value="on" selected>Datamosh ON (Optical Flow)</option>
+          <option value="off">Datamosh OFF (Clean B/D Warp)</option>
+        </select>
+      </div>
+      <div>
+        <label for="preset">톤 추출 프리셋</label>
         <select id="preset">
           <option value="shadow" selected>shadow (하늘·전선)</option>
-          <option value="structure">structure (숲·어두운 피사체)</option>
+          <option value="structure">structure (숲·어두운 배경)</option>
           <option value="wireframe">wireframe (선화 강조)</option>
         </select>
       </div>
-      <div>
-        <label for="codeColor">피날레 텍스트 색</label>
-        <select id="codeColor">
-          <option value="mono" selected>mono (1-bit 화이트+크로마)</option>
-          <option value="syntax">syntax (미세 신택스 틴트)</option>
-        </select>
-      </div>
     </div>
 
     <div class="row2">
       <div>
-        <label for="frames">총 프레임 수</label>
-        <select id="frames">
-          <option value="32">32프레임 (빠른 테스트)</option>
-          <option value="96" selected>96프레임 (전시 풀렌더)</option>
-        </select>
+        <label for="overlap">원본 끝 중첩 시간 (초)</label>
+        <input id="overlap" type="number" step="0.5" min="0.5" max="5.0" value="2.0" />
       </div>
       <div>
-        <label for="fps">재생 속도 (FPS)</label>
-        <select id="fps">
-          <option value="6" selected>6 fps (천천히 감상)</option>
-          <option value="8">8 fps (여유로운 리듬)</option>
-          <option value="12">12 fps (표준 컷감)</option>
-          <option value="24">24 fps (고속 펀치감)</option>
-        </select>
+        <label for="fps">타겟 FPS</label>
+        <input id="fps" type="number" min="6" max="30" value="24" />
       </div>
     </div>
 
+    <button id="runBtn" onclick="startRender()" disabled>파일을 먼저 선택하세요</button>
+    <div class="status" id="statusTxt"></div>
     <div class="hint">
-      * 32프레임은 약 15~30초, 96프레임 풀렌더는 약 1~3분 소요됩니다.<br/>
-      * 완료되면 MP4 + GIF + 24컷 시트 + 무손실 PNG ZIP을 바로 다운로드할 수 있습니다.
-    </div>
-
-    <button id="runBtn" onclick="startRender()">풀렌더링 시작</button>
-    <div id="progWrap" class="progress">
-      <div class="bar-bg"><div id="barFill" class="bar-fill"></div></div>
-      <div id="statusTxt" class="status">준비 중...</div>
+      * 영상 업로드 시 원본 끝 2.0초 전부터 24fps로 자동 동기화하여 코드화가 물리며 이어집니다.<br/>
+      * 기존 5종 바리에이션 전체는 GitHub <code>archive/v11-all-variations</code> 브랜치에 보존되어 있습니다.
     </div>
   </section>
 
   <section class="card">
-    <h3 style="margin:0 0 8px;color:var(--cyan);">렌더링 결과 미리보기</h3>
-    <div id="emptyMsg" class="hint">좌측에서 사진을 넣고 <b>풀렌더링 시작</b>을 누르면 여기에 MP4, GIF, 24컷 컨택트 시트가 표시됩니다.</div>
+    <h3 style="margin:0 0 8px;color:var(--cyan);">렌더 결과 미리보기</h3>
+    <div id="emptyMsg" class="hint">왼쪽에서 영상 또는 사진을 올리고 렌더를 실행하면 여기에 MP4, GIF, 24컷 시트가 표시됩니다.</div>
     <div id="resultArea" style="display:none;">
-      <div id="dlBar" class="downloads"></div>
+      <div class="downloads" id="dlBar"></div>
       <div class="tabs">
-        <button class="tab active" onclick="showTab('gif', this)">GIF 미리보기</button>
-        <button class="tab" onclick="showTab('mp4', this)">MP4 재생</button>
-        <button class="tab" onclick="showTab('sheet', this)">24컷 컨택트 시트</button>
+        <button class="tab active" onclick="showTab('mp4', this)">Full Stitched MP4</button>
+        <button class="tab" onclick="showTab('gif', this)">VFX Tail GIF</button>
+        <button class="tab" onclick="showTab('sheet', this)">24컷 시트</button>
       </div>
-      <div id="tab-gif"><img id="resGif" class="preview-media" alt="GIF preview" /></div>
-      <div id="tab-mp4" style="display:none;"><video id="resMp4" class="preview-media" controls loop autoplay muted></video></div>
-      <div id="tab-sheet" style="display:none;"><img id="resSheet" class="preview-media" alt="Contact sheet" /></div>
+      <video id="resMp4" class="preview-media" controls autoplay loop muted playsinline></video>
+      <img id="resGif" class="preview-media" style="display:none;" alt="gif" />
+      <img id="resSheet" class="preview-media" style="display:none;" alt="sheet" />
     </div>
   </section>
 </main>
+
 <script>
 let selectedB64 = null;
 let selectedName = "upload.png";
 
-function handleFile(f) {
-  if (!f) return;
-  selectedName = f.name || "upload.png";
+const fileIn = document.getElementById("fileIn");
+const drop = document.getElementById("drop");
+drop.addEventListener("dragover", e => { e.preventDefault(); drop.style.background = "#10287a"; });
+drop.addEventListener("dragleave", () => { drop.style.background = "#081648"; });
+drop.addEventListener("drop", e => {
+  e.preventDefault();
+  drop.style.background = "#081648";
+  if (e.dataTransfer.files.length) loadFile(e.dataTransfer.files[0]);
+});
+fileIn.addEventListener("change", () => { if (fileIn.files.length) loadFile(fileIn.files[0]); });
+
+function loadFile(file) {
+  selectedName = file.name || "upload.mp4";
   const reader = new FileReader();
   reader.onload = () => {
     selectedB64 = reader.result;
-    const img = document.getElementById("previewIn");
-    img.src = selectedB64;
-    img.style.display = "inline-block";
-    document.getElementById("dropText").textContent = selectedName;
+    document.getElementById("dropText").textContent = "선택됨: " + selectedName;
+    const prev = document.getElementById("previewIn");
+    if (file.type.startsWith("image/")) {
+      prev.src = selectedB64;
+      prev.style.display = "inline-block";
+    } else {
+      prev.style.display = "none";
+    }
+    const btn = document.getElementById("runBtn");
+    btn.disabled = false;
+    btn.textContent = "v12 VFX 렌더 시작 (24fps)";
   };
-  reader.readAsDataURL(f);
+  reader.readAsDataURL(file);
 }
-document.getElementById("fileIn").addEventListener("change", e => handleFile(e.target.files[0]));
-const drop = document.getElementById("drop");
-drop.addEventListener("dragover", e => { e.preventDefault(); drop.style.background = "#102880"; });
-drop.addEventListener("dragleave", () => { drop.style.background = "#081648"; });
-drop.addEventListener("drop", e => { e.preventDefault(); drop.style.background = "#081648"; handleFile(e.dataTransfer.files[0]); });
 
-function showTab(name, btn) {
-  ["gif", "mp4", "sheet"].forEach(k => document.getElementById("tab-" + k).style.display = (k === name ? "block" : "none"));
+function showTab(kind, btn) {
   document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
   btn.classList.add("active");
+  document.getElementById("resMp4").style.display = kind === "mp4" ? "block" : "none";
+  document.getElementById("resGif").style.display = kind === "gif" ? "block" : "none";
+  document.getElementById("resSheet").style.display = kind === "sheet" ? "block" : "none";
 }
 
 async function startRender() {
-  if (!selectedB64) { alert("먼저 이미지를 선택해 주세요."); return; }
+  if (!selectedB64) return;
   const btn = document.getElementById("runBtn");
   btn.disabled = true;
-  document.getElementById("progWrap").style.display = "block";
-  document.getElementById("barFill").style.width = "3%";
-  document.getElementById("statusTxt").textContent = "작업 등록 중...";
-
+  document.getElementById("statusTxt").textContent = "업로드 및 v12 24fps 렌더 중... (약 15~30초 소요)";
   const payload = {
     filename: selectedName,
-    image_b64: selectedB64,
-    piece: Number(document.getElementById("piece").value),
-    warp_style: document.getElementById("warpStyle").value,
+    file_b64: selectedB64,
+    ending: document.getElementById("ending").value,
+    finale: document.getElementById("finale").value,
+    use_datamosh: document.getElementById("datamosh").value === "on",
     preset: document.getElementById("preset").value,
-    code_color: document.getElementById("codeColor").value,
-    frames: Number(document.getElementById("frames").value),
-    fps: Number(document.getElementById("fps").value),
+    overlap_sec: parseFloat(document.getElementById("overlap").value || "2.0"),
+    fps: parseInt(document.getElementById("fps").value || "24", 10),
   };
-
-  try {
-    const resp = await fetch("/api/render", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "Render failed");
-    pollJob(data.job_id);
-  } catch (err) {
-    document.getElementById("statusTxt").textContent = "오류: " + err.message;
+  const r = await fetch("/api/render", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
+  const data = await r.json();
+  if (!r.ok) {
+    document.getElementById("statusTxt").textContent = "에러: " + (data.error || r.status);
     btn.disabled = false;
+    return;
   }
+  pollJob(data.job_id);
 }
 
 async function pollJob(jobId) {
-  const res = await fetch("/api/status?id=" + encodeURIComponent(jobId));
-  const j = await res.json();
-  const pct = j.total > 0 ? Math.round((j.done / j.total) * 100) : 5;
-  document.getElementById("barFill").style.width = pct + "%";
-  document.getElementById("statusTxt").textContent = j.message || (pct + "%");
-
+  const r = await fetch("/api/status?id=" + encodeURIComponent(jobId));
+  const j = await r.json();
+  document.getElementById("statusTxt").textContent = j.message || j.state;
   if (j.state === "done") {
     document.getElementById("runBtn").disabled = false;
     document.getElementById("emptyMsg").style.display = "none";
     document.getElementById("resultArea").style.display = "block";
+    document.getElementById("resMp4").src = j.full_mp4_url + "&t=" + Date.now();
     document.getElementById("resGif").src = j.gif_url + "&t=" + Date.now();
-    document.getElementById("resMp4").src = j.mp4_url + "&t=" + Date.now();
     document.getElementById("resSheet").src = j.sheet_url + "&t=" + Date.now();
     document.getElementById("dlBar").innerHTML = `
-      <a class="btn-dl" href="${j.mp4_url}" download>MP4 다운로드</a>
-      <a class="btn-dl" href="${j.gif_url}" download>GIF 다운로드</a>
-      <a class="btn-dl" href="${j.sheet_url}" download>24컷 시트 다운로드</a>
-      <a class="btn-dl" href="${j.zip_url}" download>무손실 PNG 전체 (.zip)</a>
+      <a class="btn-dl" href="${j.full_mp4_url}" download>Full Stitched MP4</a>
+      <a class="btn-dl" href="${j.tail_mp4_url}" download>VFX Tail MP4</a>
+      <a class="btn-dl" href="${j.gif_url}" download>GIF 미리보기</a>
+      <a class="btn-dl" href="${j.sheet_url}" download>24컷 시트</a>
     `;
   } else if (j.state === "error") {
     document.getElementById("runBtn").disabled = false;
     document.getElementById("statusTxt").textContent = "실패: " + j.message;
   } else {
-    setTimeout(() => pollJob(jobId), 600);
+    setTimeout(() => pollJob(jobId), 800);
   }
 }
 </script>
@@ -265,63 +243,35 @@ async function pollJob(jobId) {
 """
 
 
-def _run_render_job(job_id: str, bgr: np.ndarray, params: dict[str, object]) -> None:
+def _run_v12_job(job_id: str, input_file: Path, params: dict[str, object]) -> None:
     job_dir = JOBS_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    piece = int(params["piece"])
-    ai_preset, layout, _ = resolve_piece_config(piece)
-    num_frames = int(params["frames"])
-    fps = int(params["fps"])
-    ascii_cell = 7 if bgr.shape[0] < 500 else 9
-    seq_name = f"piece{piece}_{ai_preset}"
-
-    def on_progress(done: int, total: int, msg: str) -> None:
-        with JOBS_LOCK:
-            JOBS[job_id]["done"] = done
-            JOBS[job_id]["total"] = total
-            JOBS[job_id]["message"] = f"[{done}/{total}] {msg}"
-
     try:
-        manifest = render_full_sequence(
-            bgr=bgr,
-            output_dir=job_dir,
-            name=seq_name,
-            num_frames=num_frames,
+        finale_layout = str(params["finale"])
+        ending = str(params["ending"])
+        ai_era = "diffusion" if finale_layout == "radial-dissolve" else "genesis"
+        res = render_video_vfx_sequence(
+            input_path=input_file,
+            out_dir=job_dir,
             preset=str(params["preset"]),
-            ai_code_preset=ai_preset,
-            finale_layout=layout,
-            warp_style_override=str(params["warp_style"]),
-            code_color=str(params["code_color"]),
-            ascii_cell=ascii_cell,
-            void_fill=0.75,
-            base_seed=42,
-            fps_list=(fps,),
-            export_gif=True,
-            export_pngs=True,
-            verbose=False,
-            progress_cb=on_progress,
+            overlap_sec=float(params["overlap_sec"]),
+            fps=int(params["fps"]),
+            finale_layout=finale_layout,
+            ending=ending,
+            ai_era=ai_era,
+            use_datamosh=bool(params["use_datamosh"]),
+            max_width=1024,
+            seed=42,
         )
-        # Bundle lossless PNG frames into a convenient ZIP download
-        zip_path = job_dir / f"{seq_name}_frames.zip"
-        frames_dir = Path(str(manifest["frames_dir"]))
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-            for png in sorted(frames_dir.glob("frame_*.png")):
-                zf.write(png, arcname=png.name)
-
-        mp4_name = Path(str(manifest["mp4_files"][0]["path"])).name  # type: ignore[index]
-        gif_name = Path(str(manifest["gif_files"][0]["path"])).name  # type: ignore[index]
-        sheet_name = Path(str(manifest["contact_sheet"])).name
         with JOBS_LOCK:
             JOBS[job_id].update(
                 {
                     "state": "done",
-                    "done": num_frames,
-                    "total": num_frames,
-                    "message": f"완료! ({num_frames}프레임, {fps}fps)",
-                    "mp4_url": f"/api/file?id={job_id}&name={urllib.parse.quote(mp4_name)}",
-                    "gif_url": f"/api/file?id={job_id}&name={urllib.parse.quote(gif_name)}",
-                    "sheet_url": f"/api/file?id={job_id}&name={urllib.parse.quote(sheet_name)}",
-                    "zip_url": f"/api/file?id={job_id}&name={urllib.parse.quote(zip_path.name)}",
+                    "message": f"완료! ({res.total_frames}프레임 @ {res.fps}fps | ending={ending})",
+                    "full_mp4_url": f"/api/file?id={job_id}&name={urllib.parse.quote(res.full_mp4_path.name)}",
+                    "tail_mp4_url": f"/api/file?id={job_id}&name={urllib.parse.quote(res.vfx_tail_mp4_path.name)}",
+                    "gif_url": f"/api/file?id={job_id}&name={urllib.parse.quote(res.preview_gif_path.name)}",
+                    "sheet_url": f"/api/file?id={job_id}&name={urllib.parse.quote(res.contact_sheet_path.name)}",
                 }
             )
     except Exception as exc:
@@ -332,7 +282,7 @@ def _run_render_job(job_id: str, bgr: np.ndarray, params: dict[str, object]) -> 
 
 class StudioHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
-        return  # Keep terminal output clean
+        return
 
     def _send_json(self, obj: dict[str, object], status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -354,7 +304,14 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self._send_json({"ok": True, "pieces": len(EXHIBITION_PIECES)})
+            self._send_json(
+                {
+                    "ok": True,
+                    "pieces": len(EXHIBITION_PIECES),
+                    "v12_endings": list(V12_ENDINGS),
+                    "v12_finales": list(V12_FINALE_LAYOUTS),
+                }
+            )
             return
 
         if parsed.path == "/api/status":
@@ -380,7 +337,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 ".mp4": "video/mp4",
                 ".gif": "image/gif",
                 ".png": "image/png",
-                ".zip": "application/zip",
+                ".json": "application/json",
             }.get(target.suffix.lower(), "application/octet-stream")
             data = target.read_bytes()
             self.send_response(HTTPStatus.OK)
@@ -399,41 +356,46 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > 35 * 1024 * 1024:
-            self._send_json({"error": "Invalid upload size (max 35MB)"}, status=HTTPStatus.BAD_REQUEST)
+        if length <= 0 or length > 80 * 1024 * 1024:
+            self._send_json({"error": "Invalid upload size (max 80MB)"}, status=HTTPStatus.BAD_REQUEST)
             return
 
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            b64_data = str(payload["image_b64"])
+            b64_data = str(payload.get("file_b64") or payload.get("image_b64") or "")
             if "," in b64_data:
                 b64_data = b64_data.split(",", 1)[1]
-            img_bytes = base64.b64decode(b64_data)
-            arr = np.frombuffer(img_bytes, dtype=np.uint8)
-            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if bgr is None:
-                raise ValueError("Uploaded file could not be decoded as an image.")
-            # Cap oversized raw uploads gracefully to <= 1280px wide for fast studio turnaround
-            if bgr.shape[1] > 1280:
-                scale = 1280.0 / float(bgr.shape[1])
-                bgr = cv2.resize(bgr, (1280, max(120, int(round(bgr.shape[0] * scale)))), interpolation=cv2.INTER_AREA)
+            raw_bytes = base64.b64decode(b64_data)
+            raw_name = Path(str(payload.get("filename", "upload.png"))).name
+            suffix = Path(raw_name).suffix.lower() or ".png"
+            job_id = uuid.uuid4().hex[:10]
+            job_dir = JOBS_ROOT / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            input_file = job_dir / f"input{suffix}"
+            input_file.write_bytes(raw_bytes)
         except Exception as exc:
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        job_id = uuid.uuid4().hex[:10]
+        ending = str(payload.get("ending", "particle"))
+        if ending not in V12_ENDINGS:
+            ending = "particle"
+        finale = str(payload.get("finale", "stream-tear"))
+        if finale not in V12_FINALE_LAYOUTS:
+            finale = "stream-tear"
+
         params = {
-            "piece": int(payload.get("piece", 4)),
-            "warp_style": str(payload.get("warp_style", "auto")),
+            "ending": ending,
+            "finale": finale,
+            "use_datamosh": bool(payload.get("use_datamosh", True)),
             "preset": str(payload.get("preset", "shadow")),
-            "code_color": str(payload.get("code_color", "mono")),
-            "frames": max(8, min(144, int(payload.get("frames", 96)))),
-            "fps": max(2, min(30, int(payload.get("fps", 6)))),
+            "overlap_sec": max(0.5, min(5.0, float(payload.get("overlap_sec", 2.0)))),
+            "fps": max(6, min(30, int(payload.get("fps", 24)))),
         }
         with JOBS_LOCK:
-            JOBS[job_id] = {"state": "running", "done": 0, "total": params["frames"], "message": "시작 중..."}
+            JOBS[job_id] = {"state": "running", "message": "v12 24fps 파이프라인 실행 중..."}
 
-        t = threading.Thread(target=_run_render_job, args=(job_id, bgr, params), daemon=True)
+        t = threading.Thread(target=_run_v12_job, args=(job_id, input_file, params), daemon=True)
         t.start()
         self._send_json({"job_id": job_id})
 
@@ -443,7 +405,7 @@ def create_server(host: str = "127.0.0.1", port: int = 7860) -> ThreadingHTTPSer
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local browser drag-and-drop studio for BSOD -> AI Code VFX")
+    parser = argparse.ArgumentParser(description="Local browser drag-and-drop studio for BSOD v12 VFX")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=7860, help="Port (default: 7860)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")

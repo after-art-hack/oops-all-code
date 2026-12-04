@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import cv2
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -473,6 +474,127 @@ class TestBsodPipeline(unittest.TestCase):
             self.assertEqual(grid.shape[2], 3)
             self.assertEqual(grid.shape[1], self.sample.shape[1] * 2)
             self.assertGreater(grid.shape[0], self.sample.shape[0] * 3)
+
+    def test_v12_early_code_scatter_and_optical_flow_datamosh(self) -> None:
+        from src.bsod_bridge import render_color_to_bsod_bridge
+        from src.pixel_warp import apply_optical_flow_datamosh, compute_optical_flow, warp_bsod_geometry
+
+        no_code = render_color_to_bsod_bridge(
+            self.sample, transition=0.28, preset="shadow", early_code_scatter=0.0, seed=42
+        )
+        with_code = render_color_to_bsod_bridge(
+            self.sample, transition=0.28, preset="shadow", early_code_scatter=0.65, seed=42
+        )
+        with_code2 = render_color_to_bsod_bridge(
+            self.sample, transition=0.28, preset="shadow", early_code_scatter=0.65, seed=42
+        )
+        self.assertFalse(np.array_equal(no_code, with_code))
+        self.assertTrue(np.array_equal(with_code, with_code2))
+
+        # Pan sample by 6px to create real optical flow
+        h, w = self.sample.shape[:2]
+        shifted = cv2.warpAffine(self.sample, np.float32([[1, 0, 6], [0, 1, -2]]), (w, h))
+        flow = compute_optical_flow(self.sample, shifted)
+        self.assertEqual(flow.shape, (h, w, 2))
+
+        curr_bsod = render_color_to_bsod_bridge(shifted, transition=1.0, preset="shadow", seed=43)
+        for style in ("pixel-stretch", "slit-shatter"):
+            off = warp_bsod_geometry(curr_bsod, strength=0.80, style=style, seed=43)
+            on = apply_optical_flow_datamosh(curr_bsod, with_code, flow=flow, strength=0.80, style=style, seed=43)
+            self.assertEqual(on.shape, curr_bsod.shape)
+            self.assertFalse(np.array_equal(off, on))
+
+    def test_v12_candidateA_particle_finale_pure_blue_end(self) -> None:
+        from src.flying_code import render_form_scatter_sequence, render_particle_finale_sequence
+        from src.render import hex_to_bgr
+
+        bg_bgr = np.array(hex_to_bgr("#0132D5"), dtype=np.uint8)
+        bsod_s = process_image(self.sample, mode="bsod", preset="shadow", text_mode="none", seed=42)
+        g_seq = render_form_scatter_sequence(bsod_s, num_frames=8, cell_size=9, seed=42)
+        self.assertEqual(len(g_seq), 8)
+        self.assertFalse(np.array_equal(g_seq[0], g_seq[-1]))
+
+        h, w = bsod_s.shape[:2]
+        for layout, era in (("stream-tear", "genesis"), ("radial-dissolve", "diffusion")):
+            h_seq = render_particle_finale_sequence(
+                h=h, w=w, num_frames=16, layout=layout, ai_era=era, seed=42, seed_bg_frame=g_seq[-1]
+            )
+            self.assertEqual(len(h_seq), 16)
+            # Peak dense code wall must differ strongly from pure blue
+            self.assertFalse(np.all(h_seq[3] == bg_bgr))
+            # Closing frame must be 100% mathematically pure #0132D5 BSOD blue
+            self.assertTrue(np.all(h_seq[-1] == bg_bgr))
+
+    def test_v12_candidateB_cursor_push_and_blue_spikes(self) -> None:
+        from src.render import hex_to_bgr
+        from src.terminal_push_finale import render_terminal_push_finale_sequence
+
+        bg_bgr = np.array(hex_to_bgr("#0132D5"), dtype=np.uint8)
+        seq = render_terminal_push_finale_sequence(
+            h=180, w=240, num_frames=36, layout="stream-tear", ai_era="genesis", seed=42
+        )
+        self.assertEqual(len(seq), 36)
+        # Early dense code frame has high non-blue pixel ratio
+        early_non_blue = float(np.any(seq[1] != bg_bgr, axis=2).mean())
+        mid_non_blue = float(np.any(seq[18] != bg_bgr, axis=2).mean())
+        self.assertGreater(early_non_blue, mid_non_blue)
+        # Beat 3 must contain at least one signal-noise spike frame with non-blue pixels > 0.01
+        void_frames = seq[23:34]
+        max_spike_energy = max(float(np.any(f != bg_bgr, axis=2).mean()) for f in void_frames)
+        self.assertGreater(max_spike_energy, 0.01)
+        # Final frame returns cleanly to 100% pure #0132D5
+        self.assertTrue(np.all(seq[-1] == bg_bgr))
+
+    def test_v12_video_overlap_24fps_pipeline_end_to_end(self) -> None:
+        from src.video_pipeline import render_video_vfx_sequence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Synthesize a real 1.5-second 30fps panning MP4 (45 frames)
+            vid_path = tmp_path / "pan_30fps.mp4"
+            h, w = 160, 224
+            base = cv2.resize(self.sample, (w, h), interpolation=cv2.INTER_AREA)
+            vw = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
+            for i in range(45):
+                shifted = cv2.warpAffine(base, np.float32([[1, 0, i * 0.8], [0, 1, -i * 0.2]]), (w, h), borderMode=cv2.BORDER_REFLECT)
+                vw.write(shifted)
+            vw.release()
+
+            res_a = render_video_vfx_sequence(
+                vid_path,
+                tmp_path / "out_a",
+                overlap_sec=0.8,
+                fps=24,
+                finale_layout="stream-tear",
+                ending="particle",
+                use_datamosh=True,
+                max_width=224,
+                finale_frames=20,
+                seed=42,
+            )
+            self.assertTrue(res_a.full_mp4_path.is_file())
+            self.assertTrue(res_a.vfx_tail_mp4_path.is_file())
+            self.assertTrue(res_a.preview_gif_path.is_file())
+            self.assertTrue(res_a.contact_sheet_path.is_file())
+            self.assertTrue(res_a.timeline_json_path.is_file())
+            self.assertTrue(res_a.final_pure_blue)
+            # Pre-overlap (~0.7s @ 24fps = 17f) + overlap (19f) + finale (20f)
+            self.assertGreater(res_a.total_frames, res_a.vfx_frames)
+
+            res_b = render_video_vfx_sequence(
+                vid_path,
+                tmp_path / "out_b",
+                overlap_sec=0.8,
+                fps=24,
+                finale_layout="radial-dissolve",
+                ending="cursor-push",
+                use_datamosh=False,
+                max_width=224,
+                finale_frames=24,
+                seed=42,
+            )
+            self.assertTrue(res_b.full_mp4_path.is_file())
+            self.assertTrue(res_b.final_pure_blue)
 
 
 if __name__ == "__main__":

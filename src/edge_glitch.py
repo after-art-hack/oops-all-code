@@ -4,6 +4,29 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw
+
+from src.fonts import load_monospace_font
+
+
+_EARLY_EDGE_CHARS = list("0123456789ABCDEF#{}[]<>+-=/\\|:*")
+_EARLY_BG_TOKENS = [
+    "0x4E",
+    "0xFF",
+    "0x00",
+    "01",
+    "10",
+    "NULL",
+    "SEG#",
+    "NaN",
+    "->",
+    "::",
+    "[]",
+    "{0}",
+    "A7",
+    "C0",
+    "B5",
+]
 
 
 def glitch_edge_maps(
@@ -210,3 +233,85 @@ def apply_color_edge_glitch(
             )
 
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def inject_early_code_scatter(
+    bgr: np.ndarray,
+    edge_lock: np.ndarray,
+    edge_code_prob: float = 0.30,
+    bg_code_prob: float = 0.04,
+    cell_size: int = 10,
+    seed: int = 42,
+) -> np.ndarray:
+    """Inject crisp 1-bit code characters along RGB-glitched edges and randomly across the background.
+
+    Implements storyboard Frames D-F: while the realistic color scene & RGB chroma split are still
+    alive, code glyphs begin emerging along detected edges (inheriting vibrant neon cyan/green/magenta
+    or high-contrast chroma colors) and scattering sparingly across open background sky/ground.
+    """
+    ep = float(np.clip(edge_code_prob, 0.0, 1.0))
+    bp = float(np.clip(bg_code_prob, 0.0, 1.0))
+    if ep <= 0.0 and bp <= 0.0:
+        return bgr.copy()
+
+    h, w = bgr.shape[:2]
+    ch = max(7, int(cell_size))
+    cw = max(6, int(round(ch * 0.66)))
+    cols = max(1, w // cw)
+    rows = max(1, h // ch)
+
+    # Exact block max-pooling of edge_lock per character cell so thin wires don't bloat
+    eh = rows * ch
+    ew = cols * cw
+    e_grid = edge_lock[:eh, :ew].reshape(rows, ch, cols, cw).max(axis=(1, 3))
+
+    rgb_base = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    canvas = Image.fromarray(rgb_base, mode="RGB")
+    draw = ImageDraw.Draw(canvas)
+    draw.fontmode = "1"
+    font = load_monospace_font(max(8, int(round(ch * 1.04))))
+
+    rng = np.random.default_rng(seed + 1301)
+    # High-contrast neon chroma accent palette that harmonizes with fabeuri RGB split & #0132D5 BSOD
+    edge_palette = (
+        (0, 255, 245),    # electric cyan
+        (72, 255, 130),   # neon green
+        (255, 72, 225),   # vivid magenta
+        (248, 252, 255),  # crisp white
+        (28, 108, 255),   # electric BSOD blue
+    )
+    bg_palette = (
+        (24, 96, 255),    # electric blue
+        (80, 228, 255),   # ice cyan
+        (235, 244, 255),  # crisp chalk white
+        (120, 255, 175),  # subtle neon mint
+    )
+
+    for r in range(rows):
+        y0 = r * ch
+        for c in range(cols):
+            x0 = c * cw
+            e_val = float(e_grid[r, c])
+            if e_val >= 0.26:
+                # Edge-hugging code conversion (stronger edges convert earlier & more densely)
+                p_hit = ep * float(np.clip((e_val - 0.18) / 0.55, 0.25, 1.0))
+                if rng.random() < p_hit:
+                    glyph = _EARLY_EDGE_CHARS[int(rng.integers(0, len(_EARLY_EDGE_CHARS)))]
+                    # Mix local pixel color with crisp high-contrast neon chroma so glyph pops cleanly
+                    col = edge_palette[int(rng.integers(0, len(edge_palette)))]
+                    # Tiny 1px dark/blue shadow behind bright glyphs over bright white clouds for readability
+                    draw.text((x0 + 1, y0 + 1), glyph, fill=(1, 50, 213), font=font)
+                    draw.text((x0, y0), glyph, fill=col, font=font)
+            elif bp > 0.0 and rng.random() < bp:
+                # Sparse random background code token scatter (1-3 char glitch fragment)
+                tok = _EARLY_BG_TOKENS[int(rng.integers(0, len(_EARLY_BG_TOKENS)))]
+                col = bg_palette[int(rng.integers(0, len(bg_palette)))]
+                if rng.random() < 0.55:
+                    # Single character scatter
+                    draw.text((x0, y0), tok[0], fill=col, font=font)
+                else:
+                    # Short 2-4 char code fragment sitting in open sky/background
+                    draw.text((x0 + 1, y0 + 1), tok, fill=(1, 50, 213), font=font)
+                    draw.text((x0, y0), tok, fill=col, font=font)
+
+    return cv2.cvtColor(np.asarray(canvas, dtype=np.uint8), cv2.COLOR_RGB2BGR)
