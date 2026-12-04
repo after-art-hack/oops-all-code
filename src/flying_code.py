@@ -595,3 +595,292 @@ def render_particle_finale_sequence(
         frames.append(frame)
 
     return frames
+
+
+@dataclass
+class _AshFlake:
+    x0: float
+    y0: float
+    cell_x: int
+    cell_y: int
+    cell_w: int
+    cell_h: int
+    peel_t: float
+    life_span: float
+    max_rise: float
+    wind_x: float
+    flutter_amp: float
+    hover_amp: float
+    phase_x: float
+    phase_y: float
+    char: str
+    color_bgr: tuple[int, int, int]
+    tier: int  # 0=delicate small, 1=mid, 2=hero foreground flake
+
+
+def render_inherited_ash_peel_sequence(
+    source_code_bgr: np.ndarray,
+    core_mask: np.ndarray | None = None,
+    num_frames: int = 132,
+    ai_era: str = "genesis",
+    bg_hex: str = DEFAULT_BG_HEX,
+    seed: int = 42,
+) -> list[np.ndarray]:
+    """v13 Candidate A: Zero-seam 4-layer 'burning ash' nostalgic slow peel from `source_code_bgr`.
+
+    Unlike v12 (which spawned a brand-new code wall and lifted everything at once), v13 directly
+    inherits the exact live coded landscape `source_code_bgr` (Frame 0 is 100% pixel-identical!)
+    and peels it away slowly in 4 staggered layers ('몇 꺼풀씩 나풀나풀 서서히'):
+      - Peel 1 (outer / low-core background): first thin wisps lift and flutter gently upward
+      - Peel 2 (mid-density courtyard / texture): second layer loosens in cohesive ribbons
+      - Peel 3 (architectural lines / walls): structure thins into a ghostly coded echo
+      - Peel 4 (foreground core memory — child/cat/silhouette): lingers longest, then lets go
+      - Closing frames (t >= 0.90): 100% mathematically pure `#0132D5` BSOD stillness
+    """
+    n_frames = max(16, int(num_frames))
+    h, w = source_code_bgr.shape[:2]
+    bg_bgr = hex_to_bgr(bg_hex)
+    bg_arr = np.array(bg_bgr, dtype=np.float32).reshape(1, 1, 3)
+    rng = np.random.default_rng(seed + 8801)
+
+    # Height-proportional cell size so 3:1..3.4:1 ultra-wide & 16:9 frames stay razor-sharp
+    ch = max(7, min(14, int(round(h / 46.0))))
+    cw = max(5, int(round(ch * 0.66)))
+    rows = max(1, h // ch)
+    cols = max(1, w // cw)
+
+    # Active non-BSOD pixels in the exact inherited Act 3 canvas
+    diff = np.linalg.norm(source_code_bgr.astype(np.float32) - bg_arr, axis=2)
+
+    # Foreground subject importance map: high = lingers longest (Peel 4), low = peels first (Peel 1)
+    if core_mask is not None and core_mask.shape[:2] == (h, w):
+        core_smooth = cv2.GaussianBlur(np.clip(core_mask.astype(np.float32), 0.0, 1.0), (0, 0), max(3.0, h * 0.015))
+    else:
+        active_bin = (diff > 26.0).astype(np.float32)
+        core_smooth = cv2.GaussianBlur(active_bin, (0, 0), max(5.0, h * 0.025))
+    c_hi = float(np.percentile(core_smooth, 96)) + 1e-5
+    core_norm = np.clip(core_smooth / c_hi, 0.0, 1.0)
+
+    # Smooth low-frequency organic burn-front field so peels happen in poetic ribbons, not salt-and-pepper
+    burn_noise = _smooth_2d_field(h, w, rng, freq_div=max(24, h // 8))
+    ribbon_noise = _smooth_2d_field(h, w, rng, freq_div=max(16, h // 14))
+
+    raw_stream, _, _ = build_raw_code_stream(preset=ai_era, seed=seed)
+    stream_chars = [c for c in raw_stream if 33 <= ord(c) <= 126]
+    if len(stream_chars) < 48:
+        stream_chars = list("def forward(x,w):return x@w+0xFF#NULL;if loss<1e-6:break;")
+    n_stream = len(stream_chars)
+
+    # 3 crisp 1-bit glyph sizes (small cooling ash / standard / subtle hero)
+    base_fs = max(9, int(round(ch * 1.08)))
+    all_chars = list(set(stream_chars) | set(_MUTATION_CHARS) | set(_EROSION_TINY))
+    atlases = [
+        _prebuild_glyph_atlas(all_chars, max(7, base_fs - 3)),  # Tier 0: cooling/far small ash
+        _prebuild_glyph_atlas(all_chars, base_fs),              # Tier 1: primary glyph ash
+        _prebuild_glyph_atlas(all_chars, base_fs + 2),          # Tier 2: delicate foreground flake
+    ]
+
+    flakes: list[_AshFlake] = []
+    # Step through grid cells; group 2-3 adjacent horizontal cells slightly in phase for ash-ribbon feel
+    cursor = int(rng.integers(0, n_stream))
+    cell_scores: list[tuple[int, int, int, int, float, tuple[int, int, int]]] = []
+    for r in range(rows):
+        y0 = r * ch
+        y1 = min(h, y0 + ch)
+        for c in range(cols):
+            x0 = c * cw
+            x1 = min(w, x0 + cw)
+            cell_diff = diff[y0:y1, x0:x1]
+            peak = float(cell_diff.max())
+            if peak < 24.0:
+                continue
+
+            idx = int(np.argmax(cell_diff))
+            py, px = divmod(idx, cell_diff.shape[1])
+            pix = source_code_bgr[y0 + py, x0 + px]
+            # Keep pure nostalgic BSOD white + pale ice-cyan (soften harsh magenta into clean ice-white)
+            b_v, g_v, r_v = int(pix[0]), int(pix[1]), int(pix[2])
+            if r_v > g_v + 55 and b_v > 180:
+                col_bgr = (255, 240, 220)
+            elif max(b_v, g_v, r_v) < 175:
+                col_bgr = (255, 228, 175)
+            else:
+                col_bgr = (min(255, b_v + 12), min(255, g_v + 12), min(255, r_v + 12))
+
+            cy = min(h - 1, (y0 + y1) // 2)
+            cx = min(w - 1, (x0 + x1) // 2)
+            y_norm = cy / max(1.0, float(h))
+            x_norm = cx / max(1.0, float(w))
+            # Lower score -> peels FIRST (Peel 1: upper/outer low-core background);
+            # Higher score -> lingers LONGEST (Peel 4: child/cat/doorway core silhouette!)
+            score = (
+                0.52 * float(core_norm[cy, cx])
+                + 0.26 * float(burn_noise[cy, cx])
+                + 0.12 * float(ribbon_noise[cy, cx])
+                + 0.10 * y_norm
+                - 0.04 * x_norm
+            )
+            cell_scores.append((x0, y0, x1 - x0, y1 - y0, score, col_bgr))
+
+    # Quantize cell scores cleanly into 4 distinct peeling layers (4꺼풀!) with graceful breathing gaps
+    if cell_scores:
+        scores_arr = np.array([cs[4] for cs in cell_scores], dtype=np.float32)
+        q1, q2, q3 = np.quantile(scores_arr, [0.18, 0.45, 0.75])
+    else:
+        q1, q2, q3 = 0.25, 0.50, 0.75
+
+    # Layer time windows (normalized t in [0, 1]; total duration ~5.5s -> each peel unfolds gently over ~1.0s!)
+    layer_windows = (
+        (0.06, 0.23),  # 꺼풀 1: outer sparse wisps (18%)
+        (0.22, 0.40),  # 꺼풀 2: courtyard & secondary texture (27%)
+        (0.39, 0.57),  # 꺼풀 3: walls & architecture (30%)
+        (0.56, 0.73),  # 꺼풀 4: lingering core memory — child/cat/silhouette (25%)
+    )
+
+    for (x0, y0, cw_i, ch_i, sc, col_bgr) in cell_scores:
+        if sc <= q1:
+            p_layer = 0
+            local_u = float(np.clip((sc - float(scores_arr.min())) / max(1e-4, float(q1 - scores_arr.min())), 0.0, 1.0))
+        elif sc <= q2:
+            p_layer = 1
+            local_u = float(np.clip((sc - q1) / max(1e-4, float(q2 - q1)), 0.0, 1.0))
+        elif sc <= q3:
+            p_layer = 2
+            local_u = float(np.clip((sc - q2) / max(1e-4, float(q3 - q2)), 0.0, 1.0))
+        else:
+            p_layer = 3
+            local_u = float(np.clip((sc - q3) / max(1e-4, float(scores_arr.max() - q3)), 0.0, 1.0))
+
+        t_lo, t_hi = layer_windows[p_layer]
+        peel_t = float(np.clip(t_lo + (t_hi - t_lo) * local_u + rng.uniform(-0.015, 0.015), 0.05, 0.74))
+        # Each fluttering ash flake floats slowly for ~1.1-1.5s, fading completely before t=0.90!
+        max_life = max(0.11, 0.89 - peel_t)
+        life_span = float(min(max_life, rng.uniform(0.18, 0.27)))
+
+        ch_glyph = stream_chars[cursor]
+        cursor = (cursor + 1) % n_stream
+
+        # Subtle depth tier & calm, weightless ash motion (gentle rise + leaf-like flutter sway)
+        tier = 2 if rng.random() < 0.14 else (1 if rng.random() < 0.72 else 0)
+        z_mul = (0.72, 0.96, 1.20)[tier]
+        # Gentle vertical rise (~32-62% of frame height over entire lifespan — NEVER rockets away!)
+        max_rise = h * float(rng.uniform(0.32, 0.62)) * z_mul
+        # Soft leftward-or-rightward nostalgic breeze + pendulum flutter
+        wind_x = w * float(rng.uniform(0.012, 0.036)) * z_mul
+        flutter_amp = max(4.0, h * float(rng.uniform(0.016, 0.038))) * z_mul
+        hover_amp = max(2.0, h * float(rng.uniform(0.008, 0.022)))
+
+        flakes.append(
+            _AshFlake(
+                x0=float(x0),
+                y0=float(y0),
+                cell_x=x0,
+                cell_y=y0,
+                cell_w=cw_i,
+                cell_h=ch_i,
+                peel_t=peel_t,
+                life_span=life_span,
+                max_rise=max_rise,
+                wind_x=wind_x,
+                flutter_amp=flutter_amp,
+                hover_amp=hover_amp,
+                phase_x=float(rng.uniform(0.0, 2.0 * np.pi)),
+                phase_y=float(rng.uniform(0.0, 2.0 * np.pi)),
+                char=ch_glyph,
+                color_bgr=col_bgr,
+                tier=tier,
+            )
+        )
+
+    # Sort detachment order for O(N) incremental erasure of the exact live `source_code_bgr`
+    order = np.argsort([f.peel_t for f in flakes])
+    erased = np.zeros(len(flakes), dtype=bool)
+    static_base = source_code_bgr.copy()
+    ptr = 0
+
+    frames: list[np.ndarray] = []
+    for fi in range(n_frames):
+        t = fi / max(1, n_frames - 1)
+
+        # Guarantee final ~0.6s (t >= 0.90) is 100% silent, pure #0132D5 BSOD blue!
+        if t >= 0.90:
+            frames.append(np.full((h, w, 3), bg_bgr, dtype=np.uint8))
+            continue
+
+        # Erase each cell on static_base the exact frame its ash flake lifts off
+        while ptr < len(order):
+            idx = int(order[ptr])
+            fl = flakes[idx]
+            if fl.peel_t > t:
+                break
+            static_base[fl.cell_y : fl.cell_y + fl.cell_h, fl.cell_x : fl.cell_x + fl.cell_w] = bg_bgr
+            erased[idx] = True
+            ptr += 1
+
+        # Clean up any sub-threshold untouched specks gently after Layer 4 finishes peeling
+        if t >= 0.74:
+            clean_p = float(np.clip((t - 0.74) / 0.08, 0.0, 1.0))
+            if clean_p >= 0.99:
+                frame = np.full((h, w, 3), bg_bgr, dtype=np.uint8)
+            else:
+                frame = static_base.copy()
+                kill = rng.random((h, w)) < (clean_p * 0.85)
+                frame[kill] = bg_bgr
+        else:
+            frame = static_base.copy()
+
+        # Draw living fluttering ash flakes in depth order
+        for idx, fl in enumerate(flakes):
+            if not erased[idx]:
+                continue
+            dt = t - fl.peel_t
+            if dt <= 0.0 or dt >= fl.life_span:
+                continue
+
+            age = dt / max(1e-4, fl.life_span)  # 0.0 -> 1.0
+
+            # Gentle fluttering burnt-ash trajectory:
+            # Smooth slow lift + intermittent warm-air hover + side-to-side leaf pendulum sway!
+            rise_y = fl.max_rise * (0.32 * (age ** 1.30) + 0.68 * (age ** 1.95))
+            hover_y = fl.hover_amp * np.sin(age * 5.2 + fl.phase_y) * (1.0 - 0.4 * age)
+            flutter_x = (
+                fl.wind_x * (age ** 1.20)
+                + fl.flutter_amp * np.sin(age * 6.4 + fl.phase_x) * (0.35 + 0.65 * age)
+            )
+            px = int(round(fl.x0 + flutter_x))
+            py = int(round(fl.y0 - rise_y + hover_y))
+
+            if px < -20 or px > w + 20 or py < -20 or py > h + 20:
+                continue
+
+            # Gradual 1-bit ash cooling & erosion: full glyph -> smaller far glyph -> ':' -> '.' -> gone
+            if age > 0.74:
+                evap = (age - 0.74) / 0.26
+                if ((idx * 37 + fi * 13) % 100) / 100.0 < (evap ** 1.10) * 0.90:
+                    continue
+                glyph_ch = _EROSION_TINY[(idx + fi // 2) % len(_EROSION_TINY)]
+                atlas = atlases[0]
+                col = (255, 198, 128)  # cooled pale ice-blue ember
+            elif age > 0.48:
+                glyph_ch = fl.char
+                atlas = atlases[0] if fl.tier <= 1 else atlases[1]
+                # Softly cool bright white toward pale luminous sky-cyan as it drifts farther away
+                col = (
+                    min(255, int(fl.color_bgr[0])),
+                    max(175, int(fl.color_bgr[1] * 0.92)),
+                    max(135, int(fl.color_bgr[2] * 0.80)),
+                )
+            else:
+                glyph_ch = fl.char
+                atlas = atlases[fl.tier]
+                col = fl.color_bgr
+
+            entry = atlas.get(glyph_ch) or atlas.get("0") or atlas.get(".")
+            if entry is None:
+                continue
+            mask, ox, oy = entry
+            _blit_mask(frame, mask, px + ox, py + oy, col)
+
+        frames.append(frame)
+
+    return frames

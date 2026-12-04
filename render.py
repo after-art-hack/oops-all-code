@@ -23,7 +23,13 @@ from pathlib import Path
 import cv2
 
 from src.sequence_render import render_full_sequence
-from src.video_pipeline import VIDEO_EXTENSIONS, V12_ENDINGS, V12_FINALE_LAYOUTS, render_video_vfx_sequence
+from src.video_pipeline import (
+    VIDEO_EXTENSIONS,
+    V12_ENDINGS,
+    V12_FINALE_LAYOUTS,
+    V13_BREATH_MODES,
+    render_video_vfx_sequence,
+)
 
 
 EXHIBITION_PIECES: dict[int, dict[str, str]] = {
@@ -110,21 +116,39 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--preset",
         choices=["shadow", "structure", "wireframe"],
-        default="shadow",
-        help="Tone extraction preset (shadow=bright sky/wires, structure=forest/dark subjects)",
+        default="structure",
+        help="Tone extraction preset (structure=warm indoor/house/forest/people, shadow=bright sky/wires)",
+    )
+    parser.add_argument(
+        "--pre-finale-breath",
+        choices=list(V13_BREATH_MODES),
+        default="calm",
+        help="Transition breath right after full AI code takeover: 'calm' (0.6s stillness) or 'spike' (final B/D tremor)",
+    )
+    parser.add_argument(
+        "--duration-scale",
+        type=float,
+        default=1.0,
+        help="Pacing multiplier for Act 2-4 duration (default: 1.0 -> ~11s @ 24fps)",
+    )
+    parser.add_argument(
+        "--preview-pre-sec",
+        type=float,
+        default=None,
+        help="Limit pre-overlap clean video tail to N seconds for faster review exports (default: full video)",
     )
     parser.add_argument(
         "--fps",
         type=int,
         nargs="+",
-        default=[24],
-        help="Target FPS (default: 24 for v12 video overlap)",
+        default=[0],
+        help="Target FPS (default: 0 = auto-match source video FPS, e.g. 24fps)",
     )
     parser.add_argument(
         "--max-width",
         type=int,
-        default=1024,
-        help="Resize input width to at most this many pixels (default: 1024; 0 = native resolution)",
+        default=1440,
+        help="Resize input width to at most this many pixels (default: 1440 for 3:1 ultra-wide; 0 = native resolution)",
     )
     parser.add_argument(
         "--save-frames",
@@ -184,21 +208,22 @@ def main() -> None:
         print(f"Done! Output: {out_dir} | Contact sheet: {manifest.get('contact_sheet')}")
         return
 
-    # v12 Default Workflow (24fps 2.0s Video Overlap + Datamosh ON/OFF + Candidate A / B Ending)
+    # v13 Default Workflow (Single-Take Continuous 24fps + 4-Layer Ash Peel / 0-Particle Cursor Push)
     ai_era = args.ai_era or ("diffusion" if args.finale == "radial-dissolve" else "genesis")
     dm_tag = "dmON" if args.use_datamosh else "dmOFF"
-    target_fps = int(args.fps[0]) if args.fps else 24
+    target_fps = int(args.fps[0]) if args.fps else 0
     max_w = None if args.max_width <= 0 else int(args.max_width)
     out_dir = (
         Path(args.output)
         if args.output
-        else Path("outputs") / f"{in_path.stem}_v12_{args.ending}_{args.finale}_{dm_tag}"
+        else Path("outputs") / f"{in_path.stem}_v13_{args.ending}_{args.pre_finale_breath}_{args.finale}_{dm_tag}"
     )
 
-    print(f"Rendering v12 VFX Sequence -> {out_dir}")
+    print(f"Rendering v13 Single-Take VFX Sequence -> {out_dir}")
     print(
-        f"  Input: {in_path} | FPS: {target_fps} | Overlap: {args.overlap:.1f}s | "
-        f"Finale: {args.finale} ({ai_era}) | Ending: {args.ending} | Datamosh: {'ON' if args.use_datamosh else 'OFF'}"
+        f"  Input: {in_path} | FPS: {'auto' if target_fps == 0 else target_fps} | Overlap: {args.overlap:.1f}s | "
+        f"Preset: {args.preset} | Finale: {args.finale} ({ai_era}) | Ending: {args.ending} | "
+        f"Breath: {args.pre_finale_breath} | Datamosh: {'ON' if args.use_datamosh else 'OFF'}"
     )
     res = render_video_vfx_sequence(
         input_path=in_path,
@@ -210,6 +235,9 @@ def main() -> None:
         ending=args.ending,
         ai_era=ai_era,
         use_datamosh=args.use_datamosh,
+        pre_finale_breath=args.pre_finale_breath,
+        duration_scale=args.duration_scale,
+        preview_pre_sec=args.preview_pre_sec,
         max_width=max_w,
         seed=args.seed,
         save_frames=args.save_frames,

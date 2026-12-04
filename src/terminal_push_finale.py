@@ -364,3 +364,135 @@ def render_terminal_push_finale_sequence(
         frames.append(frame)
 
     return frames
+
+
+def render_inherited_cursor_push_sequence(
+    source_code_bgr: np.ndarray,
+    num_frames: int = 132,
+    bg_hex: str = DEFAULT_BG_HEX,
+    seed: int = 42,
+    keep_cursor_at_end: bool = False,
+) -> list[np.ndarray]:
+    """v13 Candidate B: Zero-particle, zero-cut live cursor newline push directly on `source_code_bgr`.
+
+    Preserves 100% pixel continuity from Act 3 (NO intermediate particle scatter, NO blank cut!):
+      - Beat 1 (t in [0.00, 0.16]): Exact inherited `source_code_bgr` holds live while a crisp
+        blinking 1-bit terminal block cursor (`█`) awakens at the bottom-left.
+      - Beat 2 (t in [0.16, 0.56]): Rhythmic, accelerating `Enter` newline pushes physically shift
+        the ENTIRE inherited coded landscape (`source_code_bgr`) upward in discrete terminal line
+        steps (`line_h`), opening pure `#0132D5` BSOD rows below while the live cursor stays active.
+      - Beat 3 (t in [0.56, 1.00]): Pure `#0132D5` BSOD void + lone blinking pointer punctuated by
+        4 sharp intermittent signal-noise spikes (Sync Bar, B Stretch, D Shatter, Micro Zap),
+        settling into 100% pure `#0132D5` BSOD blue.
+    """
+    n_frames = max(20, int(num_frames))
+    h, w = source_code_bgr.shape[:2]
+    bg_bgr = hex_to_bgr(bg_hex)
+    rng = np.random.default_rng(seed + 5209)
+
+    # Height-proportional terminal row step so 3:1..3.4:1 ultra-wide & 16:9 feel crisp & readable
+    font_size = max(12, min(22, int(round(h / 28.0))))
+    font = load_monospace_font(font_size)
+    try:
+        char_w = max(8, int(round(float(font.getlength("M")))))
+    except AttributeError:
+        char_w = max(8, int(round(font_size * 0.64)))
+    line_h = max(font_size + 4, int(round(font_size * 1.32)))
+    num_rows = max(6, int(np.ceil(h / float(line_h))))
+
+    pad_x = max(12, char_w)
+    cursor_y = max(4, h - line_h - max(6, line_h // 4))
+    cursor_w = max(10, int(round(char_w * 1.18)))
+    cursor_h = max(14, int(round(line_h * 0.92)))
+
+    # Schedule 4 sharp intermittent signal-noise spikes during Beat 3 (blue void)
+    void_start = int(round(n_frames * 0.58))
+    void_len = max(12, n_frames - void_start)
+    spike_specs = [
+        (void_start + max(3, int(round(void_len * 0.14))), 3, 0, 0.88),  # Sync-tear RGB static bar
+        (void_start + max(8, int(round(void_len * 0.38))), 3, 1, 0.94),  # B pixel-stretch ghost code flash
+        (void_start + max(13, int(round(void_len * 0.62))), 4, 2, 0.96), # D slit-shatter static burst
+        (void_start + max(18, int(round(void_len * 0.82))), 2, 3, 0.78), # Final crisp static crackle
+    ]
+    spike_map: dict[int, tuple[int, float]] = {}
+    last_spike_end = void_start
+    for s_start, s_dur, s_kind, s_int in spike_specs:
+        for k in range(s_dur):
+            fi_s = s_start + k
+            if fi_s < n_frames - 6:
+                decay = 1.0 if k == 0 else (0.84 if k == 1 else (0.62 if k == 2 else 0.45))
+                spike_map[fi_s] = (s_kind, s_int * decay)
+                last_spike_end = max(last_spike_end, fi_s)
+
+    frames: list[np.ndarray] = []
+    for fi in range(n_frames):
+        t = fi / max(1, n_frames - 1)
+
+        if t < 0.16:
+            scroll_rows = 0
+            micro_stutter = 0.0
+            # Awaken live cursor right on frame 1 so Frame 0 stays 100% pure inherited Act 3!
+            cursor_on = (fi >= 2) and ((fi % 8) < 5)
+        elif t < 0.56:
+            # Deliberate slow single-line Enter taps at first, then accelerating push-up!
+            u = (t - 0.16) / (0.56 - 0.16)
+            raw_shift = 1.0 + (num_rows - 1) * (0.16 * u + 0.84 * (u ** 2.25))
+            scroll_rows = min(num_rows, int(round(raw_shift)))
+            micro_stutter = float(np.clip(u * 1.15, 0.0, 1.0))
+            cursor_on = (fi % 6) != 5
+        else:
+            scroll_rows = num_rows
+            micro_stutter = 0.0
+            if fi > last_spike_end and not keep_cursor_at_end:
+                cursor_on = False
+            else:
+                cursor_on = (fi % 10) < 6
+
+        scroll_px = scroll_rows * line_h
+        frame = np.full((h, w, 3), bg_bgr, dtype=np.uint8)
+
+        if scroll_px < h:
+            vis_h = h - scroll_px
+            frame[0:vis_h, :] = source_code_bgr[scroll_px:h, :]
+            # Subtle CRT horizontal scanline micro-stutter on exiting top lines during rapid pushes
+            if micro_stutter > 0.12 and vis_h > line_h:
+                num_jit = max(1, int(round(3 * micro_stutter)))
+                for _ in range(num_jit):
+                    jy = int(rng.integers(0, max(1, min(vis_h, line_h * 3))))
+                    jh = min(vis_h - jy, max(2, line_h // 3))
+                    jshift = int(rng.integers(-int(7 * micro_stutter) - 1, int(7 * micro_stutter) + 2))
+                    if jh > 0 and jshift != 0:
+                        frame[jy : jy + jh, :] = np.roll(frame[jy : jy + jh, :], jshift, axis=1)
+
+        # Anchor live 1-bit terminal block cursor at bottom-left on a clean BSOD pocket
+        if cursor_on:
+            # Subtle clean `#0132D5` 1-row margin around cursor so it reads sharply even at scroll_rows=0
+            bx0 = max(0, pad_x - 4)
+            bx1 = min(w, pad_x + cursor_w + 6)
+            by0 = max(0, cursor_y - 3)
+            by1 = min(h, cursor_y + cursor_h + 4)
+            frame[by0:by1, bx0:bx1] = bg_bgr
+            # Crisp 2px electric-cyan halo + pure white solid terminal block pointer
+            frame[
+                cursor_y + 1 : min(h, cursor_y + cursor_h + 1),
+                pad_x + 2 : min(w, pad_x + cursor_w + 2),
+            ] = (255, 235, 80)
+            frame[
+                cursor_y : min(h, cursor_y + cursor_h),
+                pad_x : min(w, pad_x + cursor_w),
+            ] = (255, 255, 255)
+
+        if fi in spike_map:
+            s_kind, s_int = spike_map[fi]
+            frame = _apply_blue_void_signal_spike(
+                frame_bgr=frame,
+                spike_kind=s_kind,
+                intensity=s_int,
+                font=font,
+                bg_hex=bg_hex,
+                seed=seed + fi * 13,
+            )
+
+        frames.append(frame)
+
+    return frames

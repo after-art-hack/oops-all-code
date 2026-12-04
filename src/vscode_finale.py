@@ -528,18 +528,17 @@ def render_bsod_code_finale(
     bg_hex: str = DEFAULT_BG_HEX,
     fg_hex: str = DEFAULT_FG_HEX,
     chromatic_shift: int = 1,
+    coverage: float = 1.0,
     seed: int = 42,
 ) -> np.ndarray:
     """Directly inherit the preceding `code_level=1.00` coded frame and composite landmark AI code.
 
-    Unlike v7 (which dimmed the prior frame to 15% and drew neat 2-column code), v8 keeps the
-    inherited `ghost_bgr` (`base_bgr`) LIVE at full visual clarity and overlays raw format-free AI
-    code using one of 5 distinct structural processing layouts:
-      - `stream-tear`     (genesis 1943-57)
-      - `edge-cascade`    (backprop 1986)
-      - `block-patch`     (cnn_resnet 1998-2015)
-      - `diagonal-matrix` (transformer 2017)
-      - `radial-dissolve` (diffusion 2020)
+    Keeps the inherited `ghost_bgr` (`base_bgr`) LIVE at full visual clarity and overlays raw
+    format-free AI code using the requested layout (`stream-tear` #1 or `radial-dissolve` #5
+    in v13, with legacy layouts preserved for backward compatibility).
+
+    `coverage` in [0.0, 1.0] enables monotonic, zero-cut progressive growth of the AI code
+    directly on top of `ghost_bgr` (0.0 = exact `ghost_bgr`, 1.0 = full AI code takeover).
     """
     if code_color not in ("mono", "syntax"):
         raise ValueError(f"Unsupported code_color: {code_color}")
@@ -553,12 +552,21 @@ def render_bsod_code_finale(
         base_bgr = np.zeros((int(height), int(width), 3), dtype=np.uint8)
         base_bgr[:] = bg_bgr
 
+    cov = float(np.clip(coverage, 0.0, 1.0))
+    if cov <= 0.0:
+        return base_bgr
+
     stream, heroes, default_layout = build_raw_code_stream(preset=preset, code_file=code_file, seed=seed)
     resolved_layout = default_layout if layout == "auto" else layout
     if resolved_layout not in FINALE_LAYOUTS:
         raise ValueError(f"Unsupported finale layout: {resolved_layout}. Choose from {FINALE_LAYOUTS}")
 
-    # Optionally gently modulate base contrast only if user explicitly lowers ghost_strength < 0.75
+    # Scale default font cleanly by height so ultra-wide (3:1..15:1) media walls remain sharp & legible
+    h_img, w_img = base_bgr.shape[:2]
+    eff_font = font_size
+    if eff_font is None and (w_img / max(1.0, float(h_img))) >= 2.2:
+        eff_font = max(12, min(20, int(round(h_img / 26.0))))
+
     g_keep = float(np.clip(ghost_strength, 0.20, 1.0))
     if g_keep < 0.75 and ghost_bgr is not None:
         bg_arr = np.array(bg_bgr, dtype=np.float32).reshape(1, 1, 3)
@@ -570,51 +578,36 @@ def render_bsod_code_finale(
     ec = float(np.clip(edge_chroma, 0.0, 1.0))
 
     if resolved_layout == "stream-tear":
-        return _layout_stream_tear(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, font_size, seed)
-    if resolved_layout == "edge-cascade":
-        return _layout_edge_cascade(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, font_size, seed)
-    if resolved_layout == "block-patch":
-        return _layout_block_patch(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, font_size, seed)
-    if resolved_layout == "diagonal-matrix":
-        return _layout_diagonal_matrix(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, font_size, seed)
-    return _layout_radial_dissolve(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, font_size, seed)
+        full_out = _layout_stream_tear(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, eff_font, seed)
+    elif resolved_layout == "edge-cascade":
+        full_out = _layout_edge_cascade(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, eff_font, seed)
+    elif resolved_layout == "block-patch":
+        full_out = _layout_block_patch(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, eff_font, seed)
+    elif resolved_layout == "diagonal-matrix":
+        full_out = _layout_diagonal_matrix(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, eff_font, seed)
+    else:
+        full_out = _layout_radial_dissolve(base_bgr, stream, heroes, bg_bgr, fg_bgr, gl, ec, code_color, eff_font, seed)
 
+    if cov >= 0.999:
+        return full_out
 
-def render_vscode_finale(
-    ghost_bgr: np.ndarray | None = None,
-    height: int = 768,
-    width: int = 1024,
-    preset: str = "genesis",
-    code_file: str | None = None,
-    theme: str = "bsod-mono",
-    chrome: str = "minimal",
-    layout: str = "auto",
-    ghost_strength: float = 0.85,
-    glitch_strength: float = 0.65,
-    font_size: int | None = None,
-    seed: int = 42,
-    code_color: str | None = None,
-    composite_mode: str = "screen",
-    edge_chroma: float = 0.80,
-    bg_hex: str = DEFAULT_BG_HEX,
-    fg_hex: str = DEFAULT_FG_HEX,
-) -> np.ndarray:
-    """Backward-compatible wrapper forwarding to `render_bsod_code_finale`."""
-    resolved_color = code_color if code_color is not None else ("syntax" if theme in ("bsod-syntax", "syntax") else "mono")
-    return render_bsod_code_finale(
-        ghost_bgr=ghost_bgr,
-        height=height,
-        width=width,
-        preset=preset,
-        code_file=code_file,
-        layout=layout,
-        code_color=resolved_color,
-        composite_mode=composite_mode,
-        ghost_strength=ghost_strength,
-        glitch_strength=glitch_strength,
-        edge_chroma=edge_chroma,
-        font_size=font_size,
-        bg_hex=bg_hex,
-        fg_hex=fg_hex,
-        seed=seed,
-    )
+    # Monotonic 1-bit layout-matched reveal field so Act 3 grows organically out of Act 2 with zero cuts!
+    rng_cov = np.random.default_rng(seed + 7717)
+    if resolved_layout == "radial-dissolve":
+        yy, xx = np.mgrid[0:h_img, 0:w_img].astype(np.float32)
+        rad = np.hypot((xx - w_img * 0.5) / max(1.0, w_img * 0.5), (yy - h_img * 0.5) / max(1.0, h_img * 0.5))
+        rad_n = np.clip(rad / 1.42, 0.0, 1.0)
+        coarse = rng_cov.random((max(4, h_img // 28), max(4, w_img // 28))).astype(np.float32)
+        noise = cv2.resize(coarse, (w_img, h_img), interpolation=cv2.INTER_CUBIC)
+        reveal_field = np.clip(rad_n * 0.52 + noise * 0.48, 0.0, 1.0)
+    else:
+        # #1 stream-tear: crisp horizontal memory-stride bands & line segments locking in across full width
+        band_h = max(8, h_img // 28)
+        n_bands = max(2, h_img // band_h + 1)
+        band_order = rng_cov.random((n_bands, max(6, w_img // 84))).astype(np.float32)
+        reveal_field = cv2.resize(band_order, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+
+    mask = reveal_field <= cov
+    out = base_bgr.copy()
+    out[mask] = full_out[mask]
+    return out

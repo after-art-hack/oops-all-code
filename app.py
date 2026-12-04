@@ -22,7 +22,7 @@ import uuid
 import webbrowser
 
 from render import EXHIBITION_PIECES
-from src.video_pipeline import V12_ENDINGS, V12_FINALE_LAYOUTS, render_video_vfx_sequence
+from src.video_pipeline import V12_ENDINGS, V12_FINALE_LAYOUTS, V13_BREATH_MODES, render_video_vfx_sequence
 
 
 JOBS_ROOT = Path(__file__).resolve().parent / "outputs" / "_studio_jobs"
@@ -102,12 +102,18 @@ INDEX_HTML = """<!doctype html>
       <div>
         <label for="preset">톤 추출 프리셋</label>
         <select id="preset">
-          <option value="shadow" selected>shadow (하늘·전선)</option>
-          <option value="structure">structure (숲·어두운 배경)</option>
+          <option value="structure" selected>structure (주택·숲·인물·중간톤)</option>
+          <option value="shadow">shadow (하늘·전선)</option>
           <option value="wireframe">wireframe (선화 강조)</option>
         </select>
       </div>
     </div>
+
+    <label for="breath">코드화 완료 직후 호흡 (Act 3 -&gt; Act 4)</label>
+    <select id="breath">
+      <option value="calm" selected>calm (0.6초 고요한 정적 후 서서히 진입)</option>
+      <option value="spike">spike (마지막 날카로운 B/D 전율 스파이크 1회 후 진입)</option>
+    </select>
 
     <div class="row2">
       <div>
@@ -200,6 +206,7 @@ async function startRender() {
     finale: document.getElementById("finale").value,
     use_datamosh: document.getElementById("datamosh").value === "on",
     preset: document.getElementById("preset").value,
+    pre_finale_breath: document.getElementById("breath").value,
     overlap_sec: parseFloat(document.getElementById("overlap").value || "2.0"),
     fps: parseInt(document.getElementById("fps").value || "24", 10),
   };
@@ -260,7 +267,9 @@ def _run_v12_job(job_id: str, input_file: Path, params: dict[str, object]) -> No
             ending=ending,
             ai_era=ai_era,
             use_datamosh=bool(params["use_datamosh"]),
-            max_width=1024,
+            pre_finale_breath=str(params.get("pre_finale_breath", "calm")),
+            preview_pre_sec=3.0,
+            max_width=1440,
             seed=42,
         )
         with JOBS_LOCK:
@@ -384,13 +393,17 @@ class StudioHandler(BaseHTTPRequestHandler):
         if finale not in V12_FINALE_LAYOUTS:
             finale = "stream-tear"
 
+        breath = str(payload.get("pre_finale_breath", "calm"))
+        if breath not in V13_BREATH_MODES:
+            breath = "calm"
         params = {
             "ending": ending,
             "finale": finale,
             "use_datamosh": bool(payload.get("use_datamosh", True)),
-            "preset": str(payload.get("preset", "shadow")),
+            "preset": str(payload.get("preset", "structure")),
+            "pre_finale_breath": breath,
             "overlap_sec": max(0.5, min(5.0, float(payload.get("overlap_sec", 2.0)))),
-            "fps": max(6, min(30, int(payload.get("fps", 24)))),
+            "fps": max(0, min(30, int(payload.get("fps", 24)))),
         }
         with JOBS_LOCK:
             JOBS[job_id] = {"state": "running", "message": "v12 24fps 파이프라인 실행 중..."}

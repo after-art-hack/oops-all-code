@@ -595,6 +595,38 @@ class TestBsodPipeline(unittest.TestCase):
             )
             self.assertTrue(res_b.full_mp4_path.is_file())
             self.assertTrue(res_b.final_pure_blue)
+            # Verify v13 single-take continuity: ZERO premature G_form_scatter in either ending!
+            tl_a = json.loads(res_a.timeline_json_path.read_text(encoding="utf-8"))
+            tl_b = json.loads(res_b.timeline_json_path.read_text(encoding="utf-8"))
+            self.assertFalse(any("scatter" in e["phase"] for e in tl_a["timeline"]))
+            self.assertFalse(any("scatter" in e["phase"] for e in tl_b["timeline"]))
+
+    def test_v13_inherited_ash_peel_and_zero_particle_cursor_push_ultrawide(self) -> None:
+        from src.flying_code import render_inherited_ash_peel_sequence
+        from src.render import hex_to_bgr
+        from src.terminal_push_finale import render_inherited_cursor_push_sequence
+        from src.vscode_finale import render_bsod_code_finale
+
+        bg_bgr = np.array(hex_to_bgr("#0132D5"), dtype=np.uint8)
+        # 3:1 ultra-wide train-window ratio
+        uw = cv2.resize(self.sample, (360, 120), interpolation=cv2.INTER_AREA)
+        bsod_s = process_image(uw, mode="bsod", preset="structure", text_mode="none", seed=42)
+        act3_mid = render_bsod_code_finale(bsod_s, preset="genesis", layout="stream-tear", coverage=0.5, seed=42)
+        act3_full = render_bsod_code_finale(bsod_s, preset="genesis", layout="stream-tear", coverage=1.0, seed=42)
+        self.assertFalse(np.array_equal(bsod_s, act3_mid))
+        self.assertFalse(np.array_equal(act3_mid, act3_full))
+
+        # Candidate A: Frame 0 must be 100% pixel-identical to Act 3 final frame, and last frame pure #0132D5!
+        ash_seq = render_inherited_ash_peel_sequence(act3_full, num_frames=32, ai_era="genesis", seed=42)
+        self.assertEqual(len(ash_seq), 32)
+        self.assertTrue(np.array_equal(ash_seq[0], act3_full))
+        self.assertTrue(np.all(ash_seq[-1] == bg_bgr))
+
+        # Candidate B: Frame 0 must be 100% pixel-identical to Act 3 final frame, and last frame pure #0132D5!
+        push_seq = render_inherited_cursor_push_sequence(act3_full, num_frames=36, seed=42)
+        self.assertEqual(len(push_seq), 36)
+        self.assertTrue(np.array_equal(push_seq[0], act3_full))
+        self.assertTrue(np.all(push_seq[-1] == bg_bgr))
 
 
 if __name__ == "__main__":

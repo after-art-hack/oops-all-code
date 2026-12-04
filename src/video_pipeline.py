@@ -1,19 +1,18 @@
-"""24fps Video 2.0s-Overlap + Optical-Flow Datamosh + Dual Finale VFX Pipeline (v12).
+"""v13 Single-Take Continuous 24fps Video-Overlap + Optical-Flow Datamosh + Dual Finale Pipeline.
 
-Supports both real video files (.mp4, .mov, .avi, .mkv) and still images (.jpg, .png, .webp):
-  1. Video Timestamp Sync: resamples the last `overlap_sec` (default 2.0s -> 48 frames @ 24fps)
-     of the input video at exact 24fps timestamps with EMA edge-mask smoothing & 12Hz glyph hold.
-  2. Storyboard Frame A -> C -> B -> D -> E -> F Choreography during the 2.0s live video overlap:
-     - Early RGB chroma glitch + edge/background random code emergence (Frames D & F).
-     - Shock spikes B (`pixel-stretch`) & D (`slit-shatter`) with explicit `use_datamosh` toggle
-       (real Farneback optical-flow P-frame datamosh ON vs clean geometric warp OFF for A/B).
-  3. Post-Video Climax (Frame G -> Frame H) with ONLY team-approved layouts #1 (`stream-tear`)
-     and #5 (`radial-dissolve`) and two selectable final endings:
-     - `particle` (Candidate A): Warped form shatters & erases into particles -> dense AI code
-       wall -> 3-layer parallax cohesive token ascent + curl wind -> pure `#0132D5` BSOD blue.
-     - `cursor-push` (Candidate B): Dense AI code wall + live blinking `█` pointer -> accelerating
-       Enter newline pushes scrolling code upward off screen -> `#0132D5` blue void + 4 sharp
-       intermittent signal-noise spikes -> pure `#0132D5` BSOD blue.
+Key architectural guarantees (v13):
+  1. Unbroken Visual Continuity (Zero intermediate particle scatter, zero blank-blue reset!):
+       Act 1 (T - overlap_sec -> T, live video): RGB split -> Snap back -> B spike (8f) -> Edge/BG code
+       Act 2 (T -> T + 3.5s, fine-grained): Deep bridge -> E spike (10f) -> BSOD lock ->
+                                            56-frame smooth in-place pixel code-ification (with 10f B/D wave)
+       Act 3 (1.5s): Direct-inheritance monotonic #1 (stream-tear) or #5 (radial-dissolve) AI code takeover
+       Breath (0.58s): Either `calm` stillness OR `spike` final shock tremor before Act 4
+       Act 4 (5.5s):
+         - Candidate A (`particle`): 4-layer 'burning ash' slow fluttering peel directly from Act 3's pixels
+         - Candidate B (`cursor-push`): ZERO particles — Act 3's exact coded canvas pushed upward row-by-row
+                                        by a live blinking `█` pointer -> `#0132D5` void + 4 signal-noise spikes
+  2. Locked Fixed-Camera Framing: Zero synthetic zoom/pan; ultra-wide (3.0:1..15:1) height-scaled typography.
+  3. Native FPS Sync (`fps=0` / `None` auto-matches source video FPS, e.g. 24.000fps).
 """
 
 from __future__ import annotations
@@ -28,16 +27,18 @@ from PIL import Image
 
 from src.bsod_bridge import render_color_to_bsod_bridge
 from src.extractors import DensityResult, build_density_map
-from src.flying_code import render_form_scatter_sequence, render_particle_finale_sequence
+from src.flying_code import render_inherited_ash_peel_sequence
 from src.pixel_ascii import pixel_bsod_to_code_ascii
 from src.pixel_warp import apply_optical_flow_datamosh, compute_optical_flow, warp_bsod_geometry
 from src.render import DEFAULT_BG_HEX, hex_to_bgr
-from src.terminal_push_finale import render_terminal_push_finale_sequence
+from src.terminal_push_finale import render_inherited_cursor_push_sequence
+from src.vscode_finale import render_bsod_code_finale
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 V12_FINALE_LAYOUTS = ("stream-tear", "radial-dissolve")
 V12_ENDINGS = ("particle", "cursor-push")
+V13_BREATH_MODES = ("calm", "spike")
 
 
 @dataclass
@@ -51,6 +52,7 @@ class VideoVfxOutputs:
     vfx_frames: int
     fps: int
     final_pure_blue: bool
+    spike_ranges: list[tuple[int, int, str]]
 
 
 def _is_video_path(path: Path) -> bool:
@@ -64,7 +66,6 @@ def _resize_to_even_max_width(bgr: np.ndarray, max_width: int | None) -> np.ndar
         nw = max(16, int(round(w * scale)) & ~1)
         nh = max(16, int(round(h * scale)) & ~1)
         return cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-    # H.264 / avc1 requires even width & height
     nw = max(16, w & ~1)
     nh = max(16, h & ~1)
     if nw != w or nh != h:
@@ -75,26 +76,30 @@ def _resize_to_even_max_width(bgr: np.ndarray, max_width: int | None) -> np.ndar
 def _load_video_segments(
     input_path: Path,
     overlap_sec: float,
-    target_fps: int,
+    target_fps: int | None,
     max_width: int | None,
-) -> tuple[list[np.ndarray], list[np.ndarray], dict]:
-    """Load & timestamp-resample pre-overlap frames and overlap window frames at `target_fps`."""
+    preview_pre_sec: float | None = None,
+) -> tuple[list[np.ndarray], list[np.ndarray], int, dict]:
+    """Load & timestamp-resample pre-overlap frames and overlap window frames (100% fixed camera)."""
     if not _is_video_path(input_path):
         img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(f"Could not read image: {input_path}")
         img = _resize_to_even_max_width(img, max_width)
-        n_overlap = max(12, int(round(overlap_sec * target_fps)))
-        # Still-photo mode: empty pre-overlap, `n_overlap` frames of the image
+        fps_out = 24 if (target_fps is None or target_fps <= 0) else int(target_fps)
+        n_overlap = max(16, int(round(overlap_sec * fps_out)))
+        n_pre = max(0, int(round((preview_pre_sec or 0.0) * fps_out)))
+        pre_frames = [img.copy() for _ in range(n_pre)]
         overlap_frames = [img.copy() for _ in range(n_overlap)]
         meta = {
             "source_type": "image",
-            "src_fps": float(target_fps),
+            "src_fps": float(fps_out),
+            "target_fps": fps_out,
             "src_duration_sec": float(overlap_sec),
-            "pre_overlap_frames": 0,
-            "overlap_frames": n_overlap,
+            "pre_overlap_frames": len(pre_frames),
+            "overlap_frames": len(overlap_frames),
         }
-        return [], overlap_frames, meta
+        return pre_frames, overlap_frames, fps_out, meta
 
     cap = cv2.VideoCapture(str(input_path))
     if not cap.isOpened():
@@ -103,6 +108,23 @@ def _load_video_segments(
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
     if src_fps <= 1.0 or src_fps > 240.0:
         src_fps = 24.0
+    total_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps_out = max(6, int(round(src_fps))) if (target_fps is None or target_fps <= 0) else int(target_fps)
+
+    # Read only the needed tail window when preview_pre_sec is specified (super fast for 30s+ videos!)
+    if total_src > 0:
+        duration_sec = total_src / src_fps
+        eff_overlap = min(float(overlap_sec), duration_sec)
+        overlap_start_sec = max(0.0, duration_sec - eff_overlap)
+        if preview_pre_sec is not None and preview_pre_sec >= 0.0:
+            read_start_sec = max(0.0, overlap_start_sec - float(preview_pre_sec))
+        else:
+            read_start_sec = 0.0
+        start_idx = max(0, int(np.floor(read_start_sec * src_fps)) - 2)
+        if start_idx > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
+    else:
+        start_idx = 0
 
     raw_frames: list[np.ndarray] = []
     while True:
@@ -115,41 +137,46 @@ def _load_video_segments(
     if not raw_frames:
         raise RuntimeError(f"Video contained zero readable frames: {input_path}")
 
-    total_src = len(raw_frames)
-    duration_sec = total_src / src_fps
+    actual_total = start_idx + len(raw_frames)
+    duration_sec = actual_total / src_fps
     eff_overlap = min(float(overlap_sec), duration_sec)
     overlap_start_sec = max(0.0, duration_sec - eff_overlap)
+    if preview_pre_sec is not None and preview_pre_sec >= 0.0:
+        pre_start_sec = max(0.0, overlap_start_sec - float(preview_pre_sec))
+    else:
+        pre_start_sec = 0.0
 
     def _sample_at_time(t_sec: float) -> np.ndarray:
-        idx = int(round(t_sec * src_fps))
-        idx = max(0, min(total_src - 1, idx))
-        return raw_frames[idx]
+        abs_idx = int(round(t_sec * src_fps))
+        rel_idx = max(0, min(len(raw_frames) - 1, abs_idx - start_idx))
+        return raw_frames[rel_idx]
 
-    # Pre-overlap clean video resampled to target_fps
-    n_pre = int(round(overlap_start_sec * target_fps))
-    pre_frames = [_sample_at_time(i / float(target_fps)) for i in range(n_pre)]
+    pre_dur = max(0.0, overlap_start_sec - pre_start_sec)
+    n_pre = int(round(pre_dur * fps_out))
+    pre_frames = [_sample_at_time(pre_start_sec + i / float(fps_out)) for i in range(n_pre)]
 
-    # Overlap window [overlap_start_sec .. duration_sec] resampled strictly at target_fps
-    n_overlap = max(12, int(round(eff_overlap * target_fps)))
+    n_overlap = max(16, int(round(eff_overlap * fps_out)))
     overlap_frames = [
-        _sample_at_time(overlap_start_sec + (i / float(target_fps)))
+        _sample_at_time(overlap_start_sec + (i / float(fps_out)))
         for i in range(n_overlap)
     ]
 
     meta = {
         "source_type": "video",
         "src_fps": round(src_fps, 3),
-        "src_frames": total_src,
+        "target_fps": fps_out,
+        "src_frames": actual_total,
         "src_duration_sec": round(duration_sec, 3),
+        "pre_start_sec": round(pre_start_sec, 3),
         "overlap_start_sec": round(overlap_start_sec, 3),
         "effective_overlap_sec": round(eff_overlap, 3),
         "pre_overlap_frames": len(pre_frames),
         "overlap_frames": len(overlap_frames),
     }
-    return pre_frames, overlap_frames, meta
+    return pre_frames, overlap_frames, fps_out, meta
 
 
-def _write_mp4(frames: list[np.ndarray], out_path: Path, fps: int) -> None:
+def _write_mp4(frames: list[np.ndarray], out_path: Path, fps: float) -> None:
     if not frames:
         return
     h, w = frames[0].shape[:2]
@@ -167,18 +194,28 @@ def _write_contact_sheet_24(
     labels: list[str],
     out_path: Path,
 ) -> None:
-    """Save a crisp 6x4 (24-cut) contact sheet spanning the full VFX sequence."""
+    """Save a crisp 6x4 (24-cut) contact sheet preserving the exact aspect ratio of the input."""
     n = len(frames)
     if n == 0:
         return
+    h, w = frames[0].shape[:2]
+    # Keep wide aspect ratio crisp (e.g., 3:1 -> 420x140 tiles; 4:3 -> 320x240 tiles)
+    aspect = w / max(1.0, float(h))
+    if aspect >= 2.2:
+        tw = 420
+        th = max(110, int(round(tw / aspect)))
+    else:
+        tw = 320
+        th = max(160, int(round(tw / aspect)))
+
     idxs = np.linspace(0, n - 1, 24).round().astype(int)
     tiles = []
     for idx in idxs:
-        im = cv2.resize(frames[int(idx)], (320, 240), interpolation=cv2.INTER_AREA)
-        bar = np.zeros((24, 320, 3), dtype=np.uint8)
+        im = cv2.resize(frames[int(idx)], (tw, th), interpolation=cv2.INTER_AREA)
+        bar = np.zeros((24, tw, 3), dtype=np.uint8)
         bar[:] = (16, 16, 22)
         lbl = labels[int(idx)] if int(idx) < len(labels) else f"F{int(idx)+1:03d}"
-        cv2.putText(bar, lbl[:34], (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 245, 255), 1, cv2.LINE_AA)
+        cv2.putText(bar, lbl[:42], (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 245, 255), 1, cv2.LINE_AA)
         tile = np.vstack([bar, im])
         tile = cv2.copyMakeBorder(tile, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(12, 12, 16))
         tiles.append(tile)
@@ -186,47 +223,178 @@ def _write_contact_sheet_24(
     cv2.imwrite(str(out_path), np.vstack(rows))
 
 
+def export_datamosh_ab_videos(
+    dm_off_mp4: str | Path,
+    dm_on_mp4: str | Path,
+    out_dir: str | Path,
+    spike_ranges: list[tuple[int, int, str]] | None = None,
+    fps: int = 24,
+) -> tuple[Path, Path]:
+    """Export both real-time 24fps AND 0.5x slow-motion (12fps) spike-focused Datamosh OFF vs ON MP4s."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    cap_off = cv2.VideoCapture(str(dm_off_mp4))
+    cap_on = cv2.VideoCapture(str(dm_on_mp4))
+
+    off_frames: list[np.ndarray] = []
+    on_frames: list[np.ndarray] = []
+    while True:
+        ok1, f1 = cap_off.read()
+        ok2, f2 = cap_on.read()
+        if not ok1 or not ok2:
+            break
+        off_frames.append(f1)
+        on_frames.append(f2)
+    cap_off.release()
+    cap_on.release()
+
+    rt_path = out_root / f"datamosh_OFF_vs_ON_realtime_{fps}fps.mp4"
+    slow_path = out_root / "datamosh_OFF_vs_ON_slowmo_0.5x.mp4"
+    if not off_frames:
+        return rt_path, slow_path
+
+    h, w = off_frames[0].shape[:2]
+    aspect = w / max(1.0, float(h))
+    # Stack TOP/BOTTOM for ultra-wide (>=2.2:1) so each clip stays huge & razor-sharp!
+    # Side-by-side for normal 4:3 / 16:9!
+    vertical_stack = aspect >= 2.2
+    if vertical_stack:
+        tw = min(1280, w) & ~1
+        th = max(120, int(round(tw / aspect))) & ~1
+    else:
+        tw = min(640, w) & ~1
+        th = max(160, int(round(tw / aspect))) & ~1
+
+    def _compose(idx: int, tag_extra: str = "") -> np.ndarray:
+        a = cv2.resize(off_frames[idx], (tw, th), interpolation=cv2.INTER_AREA)
+        b = cv2.resize(on_frames[idx], (tw, th), interpolation=cv2.INTER_AREA)
+        if vertical_stack:
+            bar1 = np.zeros((28, tw, 3), dtype=np.uint8)
+            bar1[:] = (16, 16, 22)
+            cv2.putText(
+                bar1,
+                f"TOP: B/D Datamosh OFF (Clean Warp)  |  F{idx+1:03d} {tag_extra}",
+                (12, 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (235, 245, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            bar2 = np.zeros((28, tw, 3), dtype=np.uint8)
+            bar2[:] = (16, 16, 22)
+            cv2.putText(
+                bar2,
+                f"BOTTOM: B/D Optical-Flow Datamosh ON  |  F{idx+1:03d} {tag_extra}",
+                (12, 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (95, 245, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            return np.vstack([bar1, a, bar2, b])
+        bar = np.zeros((30, tw * 2, 3), dtype=np.uint8)
+        bar[:] = (16, 16, 22)
+        cv2.putText(
+            bar,
+            f"LEFT: Datamosh OFF  |  F{idx+1:03d} {tag_extra}",
+            (12, 21),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (235, 245, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            bar,
+            f"RIGHT: Optical-Flow Datamosh ON  |  F{idx+1:03d} {tag_extra}",
+            (tw + 12, 21),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (95, 245, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        return np.vstack([bar, np.hstack([a, b])])
+
+    # 1. Full real-time 24fps comparison
+    rt_frames = [_compose(i) for i in range(len(off_frames))]
+    _write_mp4(rt_frames, rt_path, float(fps))
+
+    # 2. 0.5x slow-motion clip zoomed specifically on B/D spike windows (+/- 6 context frames)
+    slow_frames: list[np.ndarray] = []
+    if spike_ranges:
+        for s0, s1, sname in spike_ranges:
+            lo = max(0, s0 - 6)
+            hi = min(len(off_frames), s1 + 6)
+            for idx in range(lo, hi):
+                in_spike = ">>> SPIKE ACTIVE <<<" if (s0 <= idx < s1) else "(context)"
+                slow_frames.append(_compose(idx, f"[{sname}] {in_spike}"))
+    else:
+        slow_frames = rt_frames
+    _write_mp4(slow_frames, slow_path, max(6.0, float(fps) * 0.5))
+    return rt_path, slow_path
+
+
+def _bell_curve(k: int, n: int, lo: float = 0.45, hi: float = 0.90) -> float:
+    """Smooth rise-peak-decay intensity curve across a sustained B/D distortion window."""
+    if n <= 1:
+        return hi
+    u = k / float(n - 1)
+    bell = float(np.sin(np.pi * u))
+    return lo + (hi - lo) * bell
+
+
 def render_video_vfx_sequence(
     input_path: str | Path,
     out_dir: str | Path,
     *,
-    preset: str = "shadow",
+    preset: str = "structure",
     overlap_sec: float = 2.0,
-    fps: int = 24,
+    fps: int | None = 0,
     finale_layout: str = "stream-tear",
     ending: str = "particle",
     ai_era: str = "genesis",
     use_datamosh: bool = True,
+    pre_finale_breath: str = "calm",
+    duration_scale: float = 1.0,
+    preview_pre_sec: float | None = None,
     bg_hex: str = DEFAULT_BG_HEX,
-    max_width: int | None = 1024,
+    max_width: int | None = 1440,
     seed: int = 42,
     save_frames: bool = False,
     finale_frames: int | None = None,
 ) -> VideoVfxOutputs:
-    """Run the complete v12 24fps 2.0s video-overlap + optical-flow datamosh + dual finale pipeline."""
+    """Run the v13 single-take continuous 24fps VFX pipeline (zero intermediate particle cuts)."""
     if finale_layout not in V12_FINALE_LAYOUTS:
-        raise ValueError(f"v12 finale_layout must be one of {V12_FINALE_LAYOUTS}, got {finale_layout!r}")
+        raise ValueError(f"v13 finale_layout must be one of {V12_FINALE_LAYOUTS}, got {finale_layout!r}")
     if ending not in V12_ENDINGS:
-        raise ValueError(f"v12 ending must be one of {V12_ENDINGS}, got {ending!r}")
+        raise ValueError(f"v13 ending must be one of {V12_ENDINGS}, got {ending!r}")
+    if pre_finale_breath not in V13_BREATH_MODES:
+        raise ValueError(f"pre_finale_breath must be one of {V13_BREATH_MODES}, got {pre_finale_breath!r}")
 
     in_path = Path(input_path)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    target_fps = max(6, int(fps))
+    dscale = float(np.clip(duration_scale, 0.35, 2.5))
 
-    pre_frames, overlap_src, src_meta = _load_video_segments(
+    pre_frames, overlap_src, target_fps, src_meta = _load_video_segments(
         input_path=in_path,
         overlap_sec=overlap_sec,
-        target_fps=target_fps,
+        target_fps=fps,
         max_width=max_width,
+        preview_pre_sec=preview_pre_sec,
     )
     h, w = overlap_src[0].shape[:2]
     n_ov = len(overlap_src)
+    # Height-proportional ASCII cell size so ultra-wide 3:1..15:1 frames stay sharp & readable!
+    ascii_cell = max(7, min(11, int(round(h / 54.0))))
 
-    # --- Stage 1: 2.0s Live Video Overlap (Storyboard Frames A -> C -> B -> D -> E -> F -> G-lock) ---
     vfx_frames: list[np.ndarray] = []
     vfx_labels: list[str] = []
     timeline_entries: list[dict] = []
+    spike_ranges: list[tuple[int, int, str]] = []
 
     ema_density: np.ndarray | None = None
     ema_edge: np.ndarray | None = None
@@ -235,26 +403,24 @@ def render_video_vfx_sequence(
     last_flow: np.ndarray | None = None
     alpha_ema = 0.65
 
-    # Exact Frame B (pixel-stretch spike) and Frame E (slit-shatter code spike) frame windows
-    b_start = max(2, int(round(n_ov * 0.24)))
-    b_end = min(n_ov - 6, b_start + max(2, int(round(n_ov * 0.065))))
-    e_start = max(b_end + 4, int(round(n_ov * 0.56)))
-    e_end = min(n_ov - 4, e_start + max(3, int(round(n_ov * 0.085))))
-    lock_start = max(e_end + 2, int(round(n_ov * 0.89)))
+    # =========================================================================
+    # ACT 1: Live Video 2.0s Overlap (T - overlap_sec -> T, Fixed Camera)
+    # =========================================================================
+    a_end = max(3, int(round(n_ov * 0.21)))
+    c_end = max(a_end + 2, int(round(n_ov * 0.33)))
+    b_len = max(4, int(round(n_ov * 0.17)))  # ~8 frames @ 24fps (0.33s readable B spike!)
+    b_end = min(n_ov - 6, c_end + b_len)
+    spike_ranges.append((c_end, b_end, "Shock1_B_PixelStretch"))
 
     for i in range(n_ov):
-        u = i / max(1, n_ov - 1)
         curr_src = overlap_src[i]
-        # 12Hz glyph cadence (hold character random seed for 2 frames at 24fps)
-        seed_i = seed + (i // 2) * 7
+        seed_i = seed + (i // 2) * 7  # 12Hz glyph cadence
 
-        # Compute dense Farneback optical flow when video is moving
         flow_i: np.ndarray | None = None
         if i > 0:
             flow_i = compute_optical_flow(overlap_src[i - 1], curr_src)
             last_flow = flow_i
 
-        # EMA temporal edge-mask smoothing (kills single-frame Canny/DoG boiling!)
         raw_dens = build_density_map(curr_src, preset=preset)
         if ema_density is None:
             ema_density = raw_dens.density.copy()
@@ -271,46 +437,46 @@ def render_video_vfx_sequence(
             fg_mask=ema_fg.astype(np.float32),
         )
 
-        # Frame A -> C -> B -> D -> E -> F -> G-Lock choreography
-        if i < int(round(n_ov * 0.14)):
-            # Frame A: RGB split + early micro-glitch
-            phase = "A_rgb_glitch"
-            t_local = i / max(1, int(round(n_ov * 0.14)) - 1)
+        if i < a_end:
+            phase = "Act1_A_rgb_split"
+            t_loc = i / max(1, a_end - 1)
             frame = render_color_to_bsod_bridge(
                 curr_src,
-                transition=0.06 + 0.14 * t_local,
+                transition=0.04 + 0.10 * t_loc,
                 preset=preset,
-                edge_glitch=0.55 + 0.25 * t_local,
+                edge_glitch=0.45 + 0.25 * t_loc,
                 early_code_scatter=0.0,
+                ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
             )
-            lbl = f"F{i+1:03d} A: RGB Split"
+            lbl = f"F{i+1:03d} Act1-A: RGB Split"
 
-        elif i < b_start:
-            # Frame C: Snap back almost clean with subtle RGB fringe
-            phase = "C_snap_back"
+        elif i < c_end:
+            phase = "Act1_C_snap_back"
             frame = render_color_to_bsod_bridge(
                 curr_src,
                 transition=0.02,
                 preset=preset,
-                edge_glitch=0.35,
+                edge_glitch=0.28,
                 early_code_scatter=0.0,
+                ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
             )
-            lbl = f"F{i+1:03d} C: Snap Back"
+            lbl = f"F{i+1:03d} Act1-C: Snap Back"
 
-        elif b_start <= i < b_end:
-            # Frame B (Zzzzt! Spike 1): Warped BSOD flash (B pixel-stretch, Datamosh ON/OFF!)
-            phase = "B_spike_pixel_stretch"
+        elif i < b_end:
+            phase = "Act1_B_spike_pixel_stretch"
+            k_sp = i - c_end
+            s_val = _bell_curve(k_sp, b_end - c_end, lo=0.50, hi=0.88)
             bsod_f = render_color_to_bsod_bridge(
                 curr_src,
                 transition=1.0,
                 preset=preset,
-                edge_glitch=0.92,
+                edge_glitch=0.90,
                 bg_hex=bg_hex,
                 seed=seed + i * 19,
                 density_res=smooth_dens,
@@ -320,7 +486,7 @@ def render_video_vfx_sequence(
                     bsod_f,
                     prev_rendered,
                     flow=flow_i,
-                    strength=0.84,
+                    strength=s_val,
                     style="pixel-stretch",
                     bg_hex=bg_hex,
                     seed=seed + i * 19,
@@ -328,191 +494,315 @@ def render_video_vfx_sequence(
             else:
                 frame = warp_bsod_geometry(
                     bsod_f,
-                    strength=0.84,
+                    strength=s_val,
                     style="pixel-stretch",
                     bg_hex=bg_hex,
                     seed=seed + i * 19,
                 )
-            lbl = f"F{i+1:03d} B: Spike ({'DM' if use_datamosh else 'NoDM'})"
-
-        elif i < e_start:
-            # Frame D: RGB spread intensifies + Edge & Background random code emergence!
-            phase = "D_rgb_early_code"
-            t_local = (i - b_end) / max(1, (e_start - b_end) - 1)
-            frame = render_color_to_bsod_bridge(
-                curr_src,
-                transition=0.14 + 0.24 * t_local,
-                preset=preset,
-                edge_glitch=0.72 + 0.22 * t_local,
-                early_code_scatter=0.26 + 0.40 * t_local,
-                bg_hex=bg_hex,
-                seed=seed_i,
-                density_res=smooth_dens,
-            )
-            lbl = f"F{i+1:03d} D: RGB+Code {int(round(t_local*100))}%"
-
-        elif e_start <= i < e_end:
-            # Frame E (Zzzzt! Spike 2): Sudden Code + Glitch Flash (D slit-shatter, Datamosh ON/OFF!)
-            phase = "E_spike_slit_shatter"
-            bsod_f = render_color_to_bsod_bridge(
-                curr_src,
-                transition=1.0,
-                preset=preset,
-                edge_glitch=0.95,
-                bg_hex=bg_hex,
-                seed=seed + i * 23,
-                density_res=smooth_dens,
-            )
-            code_f, _ = pixel_bsod_to_code_ascii(
-                bsod_f,
-                code_level=0.76,
-                cell_size=9,
-                void_fill=0.40,
-                bg_hex=bg_hex,
-                seed=seed + i * 23,
-            )
-            if use_datamosh:
-                frame = apply_optical_flow_datamosh(
-                    code_f,
-                    prev_rendered,
-                    flow=flow_i,
-                    strength=0.86,
-                    style="slit-shatter",
-                    bg_hex=bg_hex,
-                    seed=seed + i * 23,
-                )
-            else:
-                frame = warp_bsod_geometry(
-                    code_f,
-                    strength=0.86,
-                    style="slit-shatter",
-                    bg_hex=bg_hex,
-                    seed=seed + i * 23,
-                )
-            lbl = f"F{i+1:03d} E: CodeSpike ({'DM' if use_datamosh else 'NoDM'})"
-
-        elif i < lock_start:
-            # Frame F: Mid-state return -> intensifying RGB spread + heavy edge/bg code -> BSOD takeover
-            phase = "F_deep_bridge_code"
-            t_local = (i - e_end) / max(1, (lock_start - e_end) - 1)
-            frame = render_color_to_bsod_bridge(
-                curr_src,
-                transition=0.40 + 0.50 * (t_local ** 1.15),
-                preset=preset,
-                edge_glitch=0.82 + 0.18 * t_local,
-                early_code_scatter=0.62 + 0.36 * t_local,
-                bg_hex=bg_hex,
-                seed=seed_i,
-                density_res=smooth_dens,
-            )
-            lbl = f"F{i+1:03d} F: Deep Code {int(round(t_local*100))}%"
+            lbl = f"F{i+1:03d} Act1-B: Spike ({'DM' if use_datamosh else 'NoDM'})"
 
         else:
-            # Frame F->G Lock-In: Full BSOD pixel-driven ASCII + B/D warp momentum at video end T!
-            phase = "G_lock_in"
-            t_local = (i - lock_start) / max(1, (n_ov - lock_start) - 1)
-            bsod_f = render_color_to_bsod_bridge(
+            phase = "Act1_D_rgb_early_code"
+            t_loc = (i - b_end) / max(1, (n_ov - b_end) - 1)
+            frame = render_color_to_bsod_bridge(
                 curr_src,
-                transition=1.0,
+                transition=0.10 + 0.28 * t_loc,
                 preset=preset,
-                edge_glitch=0.95,
+                edge_glitch=0.66 + 0.24 * t_loc,
+                early_code_scatter=0.18 + 0.54 * t_loc,
+                ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed_i,
                 density_res=smooth_dens,
             )
-            code_f, _ = pixel_bsod_to_code_ascii(
-                bsod_f,
-                code_level=0.68 + 0.26 * t_local,
-                cell_size=9,
-                void_fill=0.35 + 0.25 * t_local,
-                warp_strength=0.35 + 0.35 * t_local,
-                warp_style="pixel-stretch" if (i % 2 == 0) else "slit-shatter",
-                bg_hex=bg_hex,
-                seed=seed_i,
-            )
-            if use_datamosh and t_local >= 0.40:
-                frame = apply_optical_flow_datamosh(
-                    code_f,
-                    prev_rendered,
-                    flow=flow_i,
-                    strength=0.42 + 0.34 * t_local,
-                    style="pixel-stretch",
-                    bg_hex=bg_hex,
-                    seed=seed_i,
-                )
-            else:
-                frame = code_f
-            lbl = f"F{i+1:03d} G0: Lock-In"
+            lbl = f"F{i+1:03d} Act1-D: RGB+Code {int(round(t_loc*100))}%"
 
         prev_rendered = frame
         vfx_frames.append(frame)
         vfx_labels.append(lbl)
-        timeline_entries.append({"frame": i + 1, "u": round(u, 4), "phase": phase, "datamosh": bool(use_datamosh)})
+        timeline_entries.append({"frame": len(vfx_frames), "phase": phase, "datamosh": bool(use_datamosh)})
 
-    # --- Stage 2: Post-Video Climax (Frame G Shatter -> Candidate A or Candidate B Frame H) ---
-    handoff_frame = vfx_frames[-1]
-    base_idx = len(vfx_frames)
+    # Cache final real video frame & smoothed density maps for unbroken Act 2 -> Act 3 -> Act 4!
+    final_src = overlap_src[-1]
+    final_dens = DensityResult(
+        density=ema_density.astype(np.float32),
+        edge_lock=ema_edge.astype(np.float32),
+        fg_mask=ema_fg.astype(np.float32),
+    )
+    # Core importance mask for 4-layer burning-ash peel (foreground subjects + crisp edges linger last!)
+    core_mask = np.clip(0.55 * final_dens.edge_lock + 0.45 * final_dens.fg_mask, 0.0, 1.0)
 
-    if ending == "particle":
-        n_g = 18 if finale_frames is None else max(6, int(round(finale_frames * 0.26)))
-        n_h = 52 if finale_frames is None else max(12, finale_frames - n_g)
-        g_seq = render_form_scatter_sequence(
-            handoff_frame,
-            num_frames=n_g,
-            flow=last_flow,
-            cell_size=10,
+    # =========================================================================
+    # ACT 2: Gradual BSOD Takeover & Ultra-Fine-Grained In-Place Pixel Code-ification
+    # =========================================================================
+    # If `finale_frames` is passed (fast unit-test override), scale Act 2/3 cleanly too
+    test_compact = finale_frames is not None and finale_frames < 40
+    n_f_bridge = 4 if test_compact else max(6, int(round(10 * dscale)))
+    n_e_spike = 4 if test_compact else max(6, int(round(10 * dscale)))
+    n_bsod_lock = 3 if test_compact else max(4, int(round(8 * dscale)))
+    n_pix_code = 10 if test_compact else max(20, int(round(56 * dscale)))
+
+    # 2A. Deep Bridge Climb (Frame F: transition 0.40 -> 0.86, heavy edge/bg code)
+    for k in range(n_f_bridge):
+        u = k / max(1, n_f_bridge - 1)
+        seed_k = seed + 300 + (k // 2) * 7
+        frame = render_color_to_bsod_bridge(
+            final_src,
+            transition=0.40 + 0.46 * u,
+            preset=preset,
+            edge_glitch=0.84 + 0.14 * u,
+            early_code_scatter=0.74 + 0.26 * u,
+            ascii_cell=ascii_cell,
             bg_hex=bg_hex,
-            seed=seed,
+            seed=seed_k,
+            density_res=final_dens,
         )
-        h_seq = render_particle_finale_sequence(
-            h=h,
-            w=w,
-            num_frames=n_h,
+        prev_rendered = frame
+        vfx_frames.append(frame)
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-F: Bridge {int(round(u*100))}%")
+        timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_F_deep_bridge"})
+
+    # 2B. Sustained Shock 2 — Frame E (D slit-shatter Code+Glitch, 10f = 0.42s readable!)
+    e_sp_start = len(vfx_frames)
+    bsod_base = render_color_to_bsod_bridge(
+        final_src,
+        transition=1.0,
+        preset=preset,
+        edge_glitch=0.92,
+        bg_hex=bg_hex,
+        seed=seed + 501,
+        density_res=final_dens,
+    )
+    for k in range(n_e_spike):
+        s_val = _bell_curve(k, n_e_spike, lo=0.52, hi=0.90)
+        code_sp, _ = pixel_bsod_to_code_ascii(
+            bsod_base,
+            code_level=0.68,
+            cell_size=ascii_cell,
+            void_fill=0.35,
+            bg_hex=bg_hex,
+            seed=seed + 550 + k * 13,
+        )
+        if use_datamosh:
+            frame = apply_optical_flow_datamosh(
+                code_sp,
+                prev_rendered,
+                flow=last_flow,
+                strength=s_val,
+                style="slit-shatter",
+                bg_hex=bg_hex,
+                seed=seed + 550 + k * 13,
+            )
+        else:
+            frame = warp_bsod_geometry(
+                code_sp,
+                strength=s_val,
+                style="slit-shatter",
+                bg_hex=bg_hex,
+                seed=seed + 550 + k * 13,
+            )
+        prev_rendered = frame
+        vfx_frames.append(frame)
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: CodeSpike ({'DM' if use_datamosh else 'NoDM'})")
+        timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_E_spike_slit_shatter", "datamosh": bool(use_datamosh)})
+    spike_ranges.append((e_sp_start, len(vfx_frames), "Shock2_E_SlitShatter"))
+
+    # 2C. Full BSOD Chroma Lock (transition 0.90 -> 1.00)
+    for k in range(n_bsod_lock):
+        u = k / max(1, n_bsod_lock - 1)
+        frame = render_color_to_bsod_bridge(
+            final_src,
+            transition=0.90 + 0.10 * u,
+            preset=preset,
+            edge_glitch=0.88,
+            early_code_scatter=0.0,
+            bg_hex=bg_hex,
+            seed=seed + 700 + (k // 2) * 7,
+            density_res=final_dens,
+        )
+        prev_rendered = frame
+        vfx_frames.append(frame)
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2: BSOD Lock")
+        timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_bsod_lock"})
+
+    # 2D. Ultra-Fine-Grained In-Place Pixel Code-ification (code_level: 0.04 -> 1.00, void_fill: 0.00 -> 0.85)
+    # Includes 1 sustained 10-frame B/D distortion wave in the middle, then snaps cleanly back into code!
+    wave_lo = int(round(n_pix_code * 0.46))
+    wave_hi = min(n_pix_code - 3, wave_lo + (3 if test_compact else max(6, int(round(10 * dscale)))))
+    w_sp_start = len(vfx_frames) + wave_lo
+    spike_ranges.append((w_sp_start, w_sp_start + (wave_hi - wave_lo), "Shock3_MidCode_BD_Wave"))
+
+    # Keep a clean BSOD base for crisp deterministic pixel-ASCII progression
+    clean_bsod = render_color_to_bsod_bridge(
+        final_src,
+        transition=1.0,
+        preset=preset,
+        edge_glitch=0.86,
+        bg_hex=bg_hex,
+        seed=seed + 801,
+        density_res=final_dens,
+    )
+    last_code_frame = clean_bsod
+    for k in range(n_pix_code):
+        u = k / max(1, n_pix_code - 1)
+        code_lvl = 0.04 + 0.96 * u
+        v_fill = float(np.clip((u - 0.18) / 0.82, 0.0, 1.0)) * 0.85
+        # 12Hz hold on glyph RNG so code cells evolve organically without frantic 24Hz strobing
+        seed_k = seed + 900 + (k // 2) * 5
+
+        if wave_lo <= k < wave_hi:
+            wk = k - wave_lo
+            wlen = wave_hi - wave_lo
+            s_val = _bell_curve(wk, wlen, lo=0.42, hi=0.84)
+            w_style = "pixel-stretch" if wk < (wlen // 2) else "slit-shatter"
+            raw_code, _ = pixel_bsod_to_code_ascii(
+                clean_bsod,
+                code_level=code_lvl,
+                cell_size=ascii_cell,
+                void_fill=v_fill,
+                bg_hex=bg_hex,
+                seed=seed_k,
+            )
+            if use_datamosh:
+                frame = apply_optical_flow_datamosh(
+                    raw_code,
+                    prev_rendered,
+                    flow=last_flow,
+                    strength=s_val,
+                    style=w_style,
+                    bg_hex=bg_hex,
+                    seed=seed + 1100 + wk * 17,
+                )
+            else:
+                frame = warp_bsod_geometry(
+                    raw_code,
+                    strength=s_val,
+                    style=w_style,
+                    bg_hex=bg_hex,
+                    seed=seed + 1100 + wk * 17,
+                )
+            phase = "Act2_mid_code_BD_wave"
+            lbl = f"F{len(vfx_frames)+1:03d} Act2: Wave ({'DM' if use_datamosh else 'NoDM'})"
+        else:
+            frame, _ = pixel_bsod_to_code_ascii(
+                clean_bsod,
+                code_level=code_lvl,
+                cell_size=ascii_cell,
+                void_fill=v_fill,
+                bg_hex=bg_hex,
+                seed=seed_k,
+            )
+            phase = "Act2_pixel_code_ramp"
+            lbl = f"F{len(vfx_frames)+1:03d} Act2: Code {int(round(code_lvl*100))}%"
+
+        last_code_frame = frame
+        prev_rendered = frame
+        vfx_frames.append(frame)
+        vfx_labels.append(lbl)
+        timeline_entries.append({"frame": len(vfx_frames), "phase": phase, "code_level": round(code_lvl, 3)})
+
+    # =========================================================================
+    # ACT 3: Direct-Inheritance Progressive AI Code Takeover (Zero Blank Reset!)
+    # =========================================================================
+    n_act3 = 6 if test_compact else max(16, int(round(36 * dscale)))
+    act3_base = last_code_frame.copy()
+    act3_final = act3_base
+    for k in range(n_act3):
+        cov = (k + 1) / float(n_act3)
+        # Fixed base seed so monotonic reveal mask expands cleanly without jumping!
+        frame = render_bsod_code_finale(
+            ghost_bgr=act3_base,
+            preset=ai_era,
             layout=finale_layout,
-            ai_era=ai_era,
+            code_color="mono",
+            ghost_strength=0.92,
+            glitch_strength=0.45 + 0.15 * cov,
+            edge_chroma=0.72,
             bg_hex=bg_hex,
-            seed=seed,
-            seed_bg_frame=g_seq[-1],
+            coverage=cov,
+            seed=seed + 1500,
         )
-        for k, fr in enumerate(g_seq):
-            vfx_frames.append(fr)
-            vfx_labels.append(f"F{base_idx+k+1:03d} G: Shatter {int(round(100*k/max(1,n_g-1)))}%")
-            timeline_entries.append({"frame": base_idx + k + 1, "phase": "G_form_scatter"})
-        for k, fr in enumerate(h_seq):
-            vfx_frames.append(fr)
-            vfx_labels.append(f"F{base_idx+n_g+k+1:03d} H-A: Particle {int(round(100*k/max(1,n_h-1)))}%")
-            timeline_entries.append({"frame": base_idx + n_g + k + 1, "phase": "H_particle_finale"})
+        act3_final = frame
+        prev_rendered = frame
+        vfx_frames.append(frame)
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act3: AI #{1 if finale_layout=='stream-tear' else 5} {int(round(cov*100))}%")
+        timeline_entries.append({"frame": len(vfx_frames), "phase": "Act3_ai_code_takeover", "coverage": round(cov, 3)})
+
+    # =========================================================================
+    # ACT 3 -> ACT 4 BREATH (`calm` stillness OR `spike` final tremor)
+    # =========================================================================
+    n_breath = 4 if test_compact else max(8, int(round(14 * dscale)))
+    if pre_finale_breath == "spike":
+        n_sp = max(2, int(round(n_breath * 0.58)))
+        b4_start = len(vfx_frames)
+        for k in range(n_breath):
+            if k < n_sp:
+                s_val = _bell_curve(k, n_sp, lo=0.45, hi=0.86)
+                if use_datamosh:
+                    frame = apply_optical_flow_datamosh(
+                        act3_final,
+                        prev_rendered,
+                        flow=last_flow,
+                        strength=s_val,
+                        style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
+                        bg_hex=bg_hex,
+                        seed=seed + 1700 + k * 19,
+                    )
+                else:
+                    frame = warp_bsod_geometry(
+                        act3_final,
+                        strength=s_val,
+                        style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
+                        bg_hex=bg_hex,
+                        seed=seed + 1700 + k * 19,
+                    )
+                lbl = f"F{len(vfx_frames)+1:03d} Breath: Final Spike"
+            else:
+                frame = act3_final.copy()
+                lbl = f"F{len(vfx_frames)+1:03d} Breath: Settle"
+            prev_rendered = frame
+            vfx_frames.append(frame)
+            vfx_labels.append(lbl)
+            timeline_entries.append({"frame": len(vfx_frames), "phase": "Breath_spike"})
+        spike_ranges.append((b4_start, b4_start + n_sp, "Shock4_PreFinale_Spike"))
     else:
-        # Candidate B: brief Form-G shatter into live blinking cursor newline-push + blue-void spikes
-        n_g = 10 if finale_frames is None else max(4, int(round(finale_frames * 0.15)))
-        n_h = 66 if finale_frames is None else max(16, finale_frames - n_g)
-        g_seq = render_form_scatter_sequence(
-            handoff_frame,
-            num_frames=n_g,
-            flow=last_flow,
-            cell_size=10,
-            bg_hex=bg_hex,
-            seed=seed,
-        )
-        h_seq = render_terminal_push_finale_sequence(
-            h=h,
-            w=w,
-            num_frames=n_h,
-            layout=finale_layout,
+        for k in range(n_breath):
+            frame = act3_final.copy()
+            vfx_frames.append(frame)
+            vfx_labels.append(f"F{len(vfx_frames):03d} Breath: Calm Hold")
+            timeline_entries.append({"frame": len(vfx_frames), "phase": "Breath_calm"})
+
+    # =========================================================================
+    # ACT 4: ONE Final Emotional Climax (Directly Inheriting `act3_final`, Zero Seam!)
+    # =========================================================================
+    n_act4 = finale_frames if finale_frames is not None else max(48, int(round(132 * dscale)))
+    if ending == "particle":
+        # Candidate A: 4-layer 'burning ash' slow fluttering peel directly from `act3_final`!
+        act4_seq = render_inherited_ash_peel_sequence(
+            source_code_bgr=act3_final,
+            core_mask=core_mask,
+            num_frames=n_act4,
             ai_era=ai_era,
             bg_hex=bg_hex,
             seed=seed,
         )
-        for k, fr in enumerate(g_seq):
+        for k, fr in enumerate(act4_seq):
             vfx_frames.append(fr)
-            vfx_labels.append(f"F{base_idx+k+1:03d} G: Shatter {int(round(100*k/max(1,n_g-1)))}%")
-            timeline_entries.append({"frame": base_idx + k + 1, "phase": "G_form_scatter"})
-        for k, fr in enumerate(h_seq):
+            vfx_labels.append(f"F{len(vfx_frames):03d} Act4-A: AshPeel {int(round(100*k/max(1,n_act4-1)))}%")
+            timeline_entries.append({"frame": len(vfx_frames), "phase": "Act4A_ash_peel_finale"})
+    else:
+        # Candidate B: ZERO particles! Exact `act3_final` pushed upward by live cursor + blue spikes!
+        act4_seq = render_inherited_cursor_push_sequence(
+            source_code_bgr=act3_final,
+            num_frames=n_act4,
+            bg_hex=bg_hex,
+            seed=seed,
+        )
+        for k, fr in enumerate(act4_seq):
             vfx_frames.append(fr)
-            vfx_labels.append(f"F{base_idx+n_g+k+1:03d} H-B: CursorPush {int(round(100*k/max(1,n_h-1)))}%")
-            timeline_entries.append({"frame": base_idx + n_g + k + 1, "phase": "H_cursor_push_finale"})
+            vfx_labels.append(f"F{len(vfx_frames):03d} Act4-B: CursorPush {int(round(100*k/max(1,n_act4-1)))}%")
+            timeline_entries.append({"frame": len(vfx_frames), "phase": "Act4B_cursor_push_finale"})
 
-    # Check pure #0132D5 BSOD ending guarantee
     bg_arr = np.array(hex_to_bgr(bg_hex), dtype=np.uint8)
     final_pure_blue = bool(np.all(vfx_frames[-1] == bg_arr))
 
@@ -524,12 +814,12 @@ def render_video_vfx_sequence(
     contact_sheet_path = out_root / "contact_sheet_24.png"
     timeline_json_path = out_root / "timeline.json"
 
-    _write_mp4(full_frames, full_mp4_path, target_fps)
-    _write_mp4(vfx_frames, vfx_tail_mp4_path, target_fps)
+    _write_mp4(full_frames, full_mp4_path, float(target_fps))
+    _write_mp4(vfx_frames, vfx_tail_mp4_path, float(target_fps))
 
-    # Save 12fps lightweight preview GIF of the VFX tail
-    gif_step = max(1, target_fps // 12)
-    gif_w = min(512, w)
+    # Lightweight preview GIF sampled cleanly to <= 90 frames so file stays snappy
+    gif_step = max(2, len(vfx_frames) // 85)
+    gif_w = min(640 if (w / max(1.0, float(h))) >= 2.2 else 480, w)
     gif_h = max(16, int(round(h * (gif_w / float(w)))))
     pil_frames = [
         Image.fromarray(cv2.cvtColor(cv2.resize(f, (gif_w, gif_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB))
@@ -540,7 +830,7 @@ def render_video_vfx_sequence(
             str(preview_gif_path),
             save_all=True,
             append_images=pil_frames[1:],
-            duration=int(round(1000.0 / max(1, target_fps / gif_step))),
+            duration=int(round(1000.0 * gif_step / max(1, target_fps))),
             loop=0,
             optimize=False,
         )
@@ -554,18 +844,24 @@ def render_video_vfx_sequence(
             cv2.imwrite(str(frames_dir / f"frame_{idx+1:04d}.png"), fr)
 
     summary = {
+        "version": "v13",
         "input": str(in_path.name),
+        "resolution": [w, h],
         "preset": preset,
         "fps": target_fps,
         "overlap_sec": overlap_sec,
         "finale_layout": finale_layout,
         "ending": ending,
+        "pre_finale_breath": pre_finale_breath,
+        "duration_scale": dscale,
         "ai_era": ai_era,
         "use_datamosh": bool(use_datamosh),
         "bg_hex": bg_hex,
         "total_frames": len(full_frames),
         "vfx_frames": len(vfx_frames),
+        "vfx_duration_sec": round(len(vfx_frames) / float(target_fps), 2),
         "final_pure_blue": final_pure_blue,
+        "spike_ranges": [{"start": s0, "end": s1, "name": sn} for s0, s1, sn in spike_ranges],
         "source_meta": src_meta,
         "timeline": timeline_entries,
     }
@@ -581,4 +877,5 @@ def render_video_vfx_sequence(
         vfx_frames=len(vfx_frames),
         fps=target_fps,
         final_pure_blue=final_pure_blue,
+        spike_ranges=spike_ranges,
     )
