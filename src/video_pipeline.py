@@ -30,12 +30,16 @@ from src.extractors import DensityResult, build_density_map
 from src.flying_code import render_inherited_ash_peel_sequence
 from src.pixel_ascii import pixel_bsod_to_code_ascii
 from src.pixel_warp import (
-    apply_localized_warp,
     apply_optical_flow_datamosh,
     compute_optical_flow,
 )
 from src.render import DEFAULT_BG_HEX, hex_to_bgr
-from src.scene_anchors import SceneAnchors, extract_scene_anchors, select_semantic_spike_mask
+from src.scene_anchors import (
+    PROGRESSION_ORDERS,
+    SceneAnchors,
+    extract_scene_anchors,
+    select_semantic_spike_mask,
+)
 from src.terminal_push_finale import render_inherited_cursor_push_sequence
 from src.vscode_finale import render_bsod_code_finale
 
@@ -362,6 +366,7 @@ def render_video_vfx_sequence(
     ending: str = "particle",
     ai_era: str = "genesis",
     use_datamosh: bool = True,
+    progression_order: str = "arch-first",
     pre_finale_breath: str = "calm",
     duration_scale: float = 1.0,
     preview_pre_sec: float | None = None,
@@ -371,13 +376,15 @@ def render_video_vfx_sequence(
     save_frames: bool = False,
     finale_frames: int | None = None,
 ) -> VideoVfxOutputs:
-    """Run the v13 single-take continuous 24fps VFX pipeline (zero intermediate particle cuts)."""
+    """Run the v14.1 single-take continuous 24fps VFX pipeline."""
     if finale_layout not in V12_FINALE_LAYOUTS:
-        raise ValueError(f"v13 finale_layout must be one of {V12_FINALE_LAYOUTS}, got {finale_layout!r}")
+        raise ValueError(f"v14 finale_layout must be one of {V12_FINALE_LAYOUTS}, got {finale_layout!r}")
     if ending not in V12_ENDINGS:
-        raise ValueError(f"v13 ending must be one of {V12_ENDINGS}, got {ending!r}")
+        raise ValueError(f"v14 ending must be one of {V12_ENDINGS}, got {ending!r}")
     if pre_finale_breath not in V13_BREATH_MODES:
         raise ValueError(f"pre_finale_breath must be one of {V13_BREATH_MODES}, got {pre_finale_breath!r}")
+    if progression_order not in PROGRESSION_ORDERS:
+        raise ValueError(f"progression_order must be one of {PROGRESSION_ORDERS}, got {progression_order!r}")
 
     in_path = Path(input_path)
     out_root = Path(out_dir)
@@ -452,12 +459,13 @@ def render_video_vfx_sequence(
             fg_mask=ema_fg.astype(np.float32),
         )
 
-        # Extract texture-free macro edges, living motion & Subject-First anchors (v14 Option A + 순서 2!)
+        # Extract texture-free macro edges, living motion, apertures & progression wavefront (순서 1 or 순서 2)
         raw_anc = extract_scene_anchors(
             curr_src,
             prev_bgr=overlap_src[i - 1] if i > 0 else None,
             temporal_ref_bgr=temporal_ref_bgr,
             flow=flow_i,
+            progression_order=progression_order,
         )
         if ema_macro_edges is None:
             ema_macro_edges = raw_anc.macro_edges.copy()
@@ -471,9 +479,12 @@ def render_video_vfx_sequence(
         smooth_anchors = SceneAnchors(
             macro_edges=ema_macro_edges.astype(np.float32),
             motion_mask=ema_motion.astype(np.float32),
+            aperture_mask=raw_anc.aperture_mask,
             subject_mask=ema_subject.astype(np.float32),
+            subject_protect=raw_anc.subject_protect,
             subject_edges=raw_anc.subject_edges,
             wavefront_seed=raw_anc.wavefront_seed,
+            progression_order=progression_order,
         )
         last_anchors = smooth_anchors
 
@@ -545,15 +556,9 @@ def render_video_vfx_sequence(
                     seed=seed + 190 + (k_sp // 2) * 11,
                 )
             else:
-                frame = apply_localized_warp(
-                    stage_f,
-                    strength=s_val,
-                    style="pixel-stretch",
-                    anchor_mask=shock1_mask,
-                    bg_hex=bg_hex,
-                    seed=seed + 190 + (k_sp // 2) * 11,
-                )
-            lbl = f"F{i+1:03d} Act1-B: Surgical ({'DM' if use_datamosh else 'NoDM'})"
+                # TRUE Datamosh OFF: 0% spatial warp, 0% pixel-stretch, 0% P-frame smear!
+                frame = stage_f
+            lbl = f"F{i+1:03d} Act1-B: {'SurgicalDM' if use_datamosh else 'CleanOFF'}"
 
         else:
             phase = "Act1_D_rgb_early_code"
@@ -586,7 +591,7 @@ def render_video_vfx_sequence(
         edge_lock=ema_edge.astype(np.float32),
         fg_mask=ema_fg.astype(np.float32),
     )
-    final_anchors = last_anchors or extract_scene_anchors(final_src)
+    final_anchors = last_anchors or extract_scene_anchors(final_src, progression_order=progression_order)
     # Core importance mask for 4-layer burning-ash peel (foreground subjects + macro contours linger last!)
     core_mask = np.clip(0.45 * final_dens.edge_lock + 0.30 * final_dens.fg_mask + 0.25 * final_anchors.subject_mask, 0.0, 1.0)
 
@@ -652,16 +657,10 @@ def render_video_vfx_sequence(
                 seed=seed + 550 + (k // 2) * 13,
             )
         else:
-            frame = apply_localized_warp(
-                bridge_sp,
-                strength=s_val,
-                style="slit-shatter",
-                anchor_mask=shock2_mask,
-                bg_hex=bg_hex,
-                seed=seed + 550 + (k // 2) * 13,
-            )
+            # TRUE Datamosh OFF: 0% spatial warp / smear!
+            frame = bridge_sp
         vfx_frames.append(frame)
-        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: 1BitLocal ({'DM' if use_datamosh else 'NoDM'})")
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: {'1BitDM' if use_datamosh else 'CleanOFF'}")
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_E_spike_slit_shatter", "datamosh": bool(use_datamosh)})
     spike_ranges.append((e_sp_start, len(vfx_frames), "Shock2_E_Surgical"))
 
@@ -739,16 +738,10 @@ def render_video_vfx_sequence(
                     seed=seed + 1100 + (wk // 2) * 17,
                 )
             else:
-                frame = apply_localized_warp(
-                    raw_code,
-                    strength=s_val,
-                    style=w_style,
-                    anchor_mask=shock3_mask,
-                    bg_hex=bg_hex,
-                    seed=seed + 1100 + (wk // 2) * 17,
-                )
+                # TRUE Datamosh OFF: pure un-smeared code progression!
+                frame = raw_code
             phase = "Act2_mid_code_BD_wave"
-            lbl = f"F{len(vfx_frames)+1:03d} Act2: LocalWave ({'DM' if use_datamosh else 'NoDM'})"
+            lbl = f"F{len(vfx_frames)+1:03d} Act2: {'LocalDM' if use_datamosh else 'CleanOFF'}"
         else:
             frame, _ = pixel_bsod_to_code_ascii(
                 clean_bsod,
@@ -818,14 +811,7 @@ def render_video_vfx_sequence(
                         seed=seed + 1700 + (k // 2) * 19,
                     )
                 else:
-                    frame = apply_localized_warp(
-                        act3_final,
-                        strength=s_val,
-                        style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
-                        anchor_mask=shock4_mask,
-                        bg_hex=bg_hex,
-                        seed=seed + 1700 + (k // 2) * 19,
-                    )
+                    frame = act3_final.copy()
                 lbl = f"F{len(vfx_frames)+1:03d} Breath: Final Spike"
             else:
                 frame = act3_final.copy()
@@ -914,7 +900,7 @@ def render_video_vfx_sequence(
             cv2.imwrite(str(frames_dir / f"frame_{idx+1:04d}.png"), fr)
 
     summary = {
-        "version": "v13",
+        "version": "v14.1",
         "input": str(in_path.name),
         "resolution": [w, h],
         "preset": preset,
@@ -922,6 +908,7 @@ def render_video_vfx_sequence(
         "overlap_sec": overlap_sec,
         "finale_layout": finale_layout,
         "ending": ending,
+        "progression_order": progression_order,
         "pre_finale_breath": pre_finale_breath,
         "duration_scale": dscale,
         "ai_era": ai_era,

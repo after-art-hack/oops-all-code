@@ -22,6 +22,7 @@ import uuid
 import webbrowser
 
 from render import EXHIBITION_PIECES
+from src.scene_anchors import PROGRESSION_ORDERS
 from src.video_pipeline import V12_ENDINGS, V12_FINALE_LAYOUTS, V13_BREATH_MODES, render_video_vfx_sequence
 
 
@@ -108,6 +109,12 @@ INDEX_HTML = """<!doctype html>
         </select>
       </div>
     </div>
+
+    <label for="order">장면 핵심 요소 침식 순서 (v14.1)</label>
+    <select id="order">
+      <option value="arch-first" selected>순서 1: 건축 개구부·윤곽 우선 -&gt; 피사체(아이·고양이) 최후 보존</option>
+      <option value="subject-first">순서 2: 움직이는 피사체(아이·고양이) 우선 -&gt; 외곽 확산</option>
+    </select>
 
     <label for="breath">코드화 완료 직후 호흡 (Act 3 -&gt; Act 4)</label>
     <select id="breath">
@@ -206,6 +213,7 @@ async function startRender() {
     finale: document.getElementById("finale").value,
     use_datamosh: document.getElementById("datamosh").value === "on",
     preset: document.getElementById("preset").value,
+    progression_order: document.getElementById("order").value,
     pre_finale_breath: document.getElementById("breath").value,
     overlap_sec: parseFloat(document.getElementById("overlap").value || "2.0"),
     fps: parseInt(document.getElementById("fps").value || "24", 10),
@@ -267,6 +275,7 @@ def _run_v12_job(job_id: str, input_file: Path, params: dict[str, object]) -> No
             ending=ending,
             ai_era=ai_era,
             use_datamosh=bool(params["use_datamosh"]),
+            progression_order=str(params.get("progression_order", "arch-first")),
             pre_finale_breath=str(params.get("pre_finale_breath", "calm")),
             preview_pre_sec=3.0,
             max_width=1440,
@@ -396,11 +405,15 @@ class StudioHandler(BaseHTTPRequestHandler):
         breath = str(payload.get("pre_finale_breath", "calm"))
         if breath not in V13_BREATH_MODES:
             breath = "calm"
+        order = str(payload.get("progression_order", "arch-first"))
+        if order not in PROGRESSION_ORDERS:
+            order = "arch-first"
         params = {
             "ending": ending,
             "finale": finale,
             "use_datamosh": bool(payload.get("use_datamosh", True)),
             "preset": str(payload.get("preset", "structure")),
+            "progression_order": order,
             "pre_finale_breath": breath,
             "overlap_sec": max(0.5, min(5.0, float(payload.get("overlap_sec", 2.0)))),
             "fps": max(0, min(30, int(payload.get("fps", 24)))),

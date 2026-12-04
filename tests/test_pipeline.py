@@ -657,6 +657,25 @@ class TestBsodPipeline(unittest.TestCase):
         # Pixels outside the Level-1 semantic mask must remain 100% byte-identical!
         self.assertTrue(np.array_equal(dm[~m], carved[~m]))
 
+    def test_v14_1_true_datamosh_off_and_order1_arch_first(self) -> None:
+        from src.scene_anchors import extract_scene_anchors, select_semantic_spike_mask
+
+        uw = cv2.resize(self.sample, (360, 120), interpolation=cv2.INTER_AREA)
+        moved = uw.copy()
+        moved[50:80, 160:195] = np.clip(moved[50:80, 160:195].astype(np.int16) + 60, 0, 255).astype(np.uint8)
+
+        anc_arch = extract_scene_anchors(moved, prev_bgr=uw, temporal_ref_bgr=uw, progression_order="arch-first")
+        anc_subj = extract_scene_anchors(moved, prev_bgr=uw, temporal_ref_bgr=uw, progression_order="subject-first")
+        # In arch-first (순서 1), the moving subject patch must have HIGHER wavefront value (converts LATER!)
+        subj_wf_arch = float(anc_arch.wavefront_seed[55:75, 165:190].mean())
+        subj_wf_subj = float(anc_subj.wavefront_seed[55:75, 165:190].mean())
+        self.assertGreater(subj_wf_arch, subj_wf_subj)
+
+        # Arch-first semantic spike mask must shield the moving subject patch more strongly than subject-first
+        m_arch = select_semantic_spike_mask(anc_arch, max_area_ratio=0.14, mb=12, seed=42)
+        m_subj = select_semantic_spike_mask(anc_subj, max_area_ratio=0.14, mb=12, seed=42)
+        self.assertLess(float(m_arch[55:75, 165:190].mean()), float(m_subj[55:75, 165:190].mean()))
+
 
 if __name__ == "__main__":
     unittest.main()

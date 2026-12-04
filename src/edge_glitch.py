@@ -380,17 +380,20 @@ def carve_semantic_early_code(
     subject_mask: np.ndarray,
     macro_edges: np.ndarray,
     motion_mask: np.ndarray | None = None,
+    aperture_mask: np.ndarray | None = None,
+    subject_protect: np.ndarray | None = None,
+    progression_order: str = "arch-first",
     intensity: float = 0.50,
     cell_size: int = 9,
     bg_hex: str = "#0132D5",
     seed: int = 42,
 ) -> np.ndarray:
-    """v14 Option A + 순서 2: Sub-surface `#0132D5` + pure-white 1-bit code carved along key elements.
+    """v14.1 Option A: Sub-surface `#0132D5` + pure-white 1-bit code carved along key elements.
 
-    Replaces cheap neon cyan/green/magenta sticker letters with restrained, architectural code
-    cavities that emerge FIRST on focal subjects & living motion (child/cat/swaying shadows),
-    then trace cleanly along dominant macro contours (doorframe/window/porch) — leaving 80-90%
-    of the warm brick wall & courtyard completely pure, unmarred film!
+    Supports both:
+      - `arch-first`    (순서 1): Carves along architectural apertures (doorway/windows/under-porch)
+                                  & macro contours FIRST while shielding the living subject (boy/cat)!
+      - `subject-first` (순서 2): Carves right on focal subjects & living motion FIRST!
     """
     inten = float(np.clip(intensity, 0.0, 1.0))
     if inten <= 0.0:
@@ -409,17 +412,29 @@ def carve_semantic_early_code(
         mot_g = motion_mask[:eh, :ew].reshape(rows, ch, cols, cw).mean(axis=(1, 3))
     else:
         mot_g = np.zeros_like(subj_g)
+    if aperture_mask is not None and aperture_mask.shape[:2] == (h, w):
+        ap_g = aperture_mask[:eh, :ew].reshape(rows, ch, cols, cw).mean(axis=(1, 3))
+    else:
+        ap_g = np.zeros_like(subj_g)
+    if subject_protect is not None and subject_protect.shape[:2] == (h, w):
+        prot_g = subject_protect[:eh, :ew].reshape(rows, ch, cols, cw).mean(axis=(1, 3))
+    else:
+        prot_g = np.zeros_like(subj_g)
 
-    # 순서 2 (Subject-First priority):
-    # Low intensity (0.15..0.45) -> ONLY focal subject contours & living motion!
-    # Higher intensity (0.45..1.00) -> expands cleanly onto dominant architectural macro edges!
-    subj_hit = np.maximum(subj_g, mot_g * 1.15)
-    # Priority score per cell [0..1]
-    macro_weight = float(np.clip((inten - 0.25) / 0.75, 0.0, 0.70))
-    cell_prio = np.maximum(
-        subj_hit * (0.45 + 0.55 * (edge_g > 0.18).astype(np.float32)),
-        edge_g * macro_weight,
-    )
+    if progression_order == "arch-first":
+        # 순서 1: Doorway/windows/under-porch apertures & macro architectural lines FIRST;
+        # actively protect the living boy & cat until high intensity!
+        arch_prio = np.maximum(edge_g * 0.92, ap_g * (0.45 + 0.45 * inten))
+        shield = np.clip(1.0 - prot_g * (1.10 - 0.55 * inten), 0.0, 1.0)
+        cell_prio = arch_prio * shield
+    else:
+        # 순서 2: Focal subject & living motion FIRST, then macro contours
+        subj_hit = np.maximum(subj_g, mot_g * 1.15)
+        macro_weight = float(np.clip((inten - 0.25) / 0.75, 0.0, 0.70))
+        cell_prio = np.maximum(
+            subj_hit * (0.45 + 0.55 * (edge_g > 0.18).astype(np.float32)),
+            edge_g * macro_weight,
+        )
 
     hex_clean = bg_hex.lstrip("#")
     bg_rgb = (int(hex_clean[0:2], 16), int(hex_clean[2:4], 16), int(hex_clean[4:6], 16))

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import cv2
 
+from src.scene_anchors import PROGRESSION_ORDERS
 from src.sequence_render import render_full_sequence
 from src.video_pipeline import (
     VIDEO_EXTENSIONS,
@@ -118,6 +119,12 @@ def parse_args() -> argparse.Namespace:
         choices=["shadow", "structure", "wireframe"],
         default="structure",
         help="Tone extraction preset (structure=warm indoor/house/forest/people, shadow=bright sky/wires)",
+    )
+    parser.add_argument(
+        "--progression-order",
+        choices=list(PROGRESSION_ORDERS),
+        default="arch-first",
+        help="Semantic invasion order: 'arch-first' (순서 1: doorway/windows/frames first -> boy/cat last) or 'subject-first' (순서 2)",
     )
     parser.add_argument(
         "--pre-finale-breath",
@@ -235,6 +242,7 @@ def main() -> None:
         ending=args.ending,
         ai_era=ai_era,
         use_datamosh=args.use_datamosh,
+        progression_order=args.progression_order,
         pre_finale_breath=args.pre_finale_breath,
         duration_scale=args.duration_scale,
         preview_pre_sec=args.preview_pre_sec,
