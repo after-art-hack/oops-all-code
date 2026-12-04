@@ -361,20 +361,97 @@ def compute_optical_flow(prev_bgr: np.ndarray, curr_bgr: np.ndarray) -> np.ndarr
     return flow.astype(np.float32)
 
 
+def _build_localized_fracture_mask(
+    h: int,
+    w: int,
+    edge_lock: np.ndarray | None,
+    locality: float,
+    mb: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Build a crisp boolean mask restricting warp/datamosh strictly to edge zones & narrow pockets.
+
+    `locality` in (0.0, 1.0]:
+      - 0.22..0.38: tasteful edge-hugging macroblocks + 2-4 narrow fracture pockets (~18-38% area)
+      - >= 0.99: full-frame mask (backward-compatible legacy behavior)
+    """
+    loc = float(np.clip(locality, 0.05, 1.0))
+    if loc >= 0.99:
+        return np.ones((h, w), dtype=bool)
+
+    gh, gw = max(2, h // mb), max(2, w // mb)
+    mask_grid = np.zeros((gh, gw), dtype=bool)
+
+    # 1. Edge-hugging macroblocks (concentrated on strongest detected structural edges!)
+    if edge_lock is not None and edge_lock.shape[:2] == (h, w):
+        e_grid = cv2.resize(edge_lock.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA)
+        # Keep top edge blocks modulated with stochastic block selection so it feels organic, not uniform
+        e_norm = e_grid / (float(np.percentile(e_grid, 95)) + 1e-4)
+        e_norm = np.clip(e_norm, 0.0, 1.0)
+        # Dilate edges by 1 block sparsely so datamosh drags right off object contours
+        e_dil = cv2.dilate(e_norm, np.ones((3, 3), dtype=np.float32))
+        rand_g = rng.random((gh, gw)).astype(np.float32)
+        score = e_norm * 0.55 + e_dil * 0.25 + rand_g * 0.20
+        thresh = float(np.clip(0.84 - 0.56 * loc, 0.28, 0.80))
+        mask_grid |= (score > thresh) & (e_dil > 0.16)
+    else:
+        rand_g = rng.random((gh, gw)).astype(np.float32)
+        mask_grid |= rand_g > (1.0 - loc * 0.65)
+
+    # 2. 2-4 narrow localized horizontal fracture pockets (never full-width mush!)
+    num_pockets = max(2, int(round(2 + 4 * loc)))
+    for _ in range(num_pockets):
+        ph = int(rng.integers(1, max(2, min(4, gh // 6 + 1))))
+        pw = int(rng.integers(max(2, gw // 6), max(4, int(gw * (0.24 + 0.26 * loc)))))
+        py0 = int(rng.integers(0, max(1, gh - ph)))
+        px0 = int(rng.integers(0, max(1, gw - pw)))
+        mask_grid[py0 : py0 + ph, px0 : px0 + pw] = True
+
+    mask_full = cv2.resize(mask_grid.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    return mask_full
+
+
+def apply_localized_warp(
+    bgr: np.ndarray,
+    strength: float = 0.70,
+    style: str = "pixel-stretch",
+    edge_lock: np.ndarray | None = None,
+    locality: float = 0.32,
+    bg_hex: str = DEFAULT_BG_HEX,
+    seed: int = 42,
+) -> np.ndarray:
+    """Apply clean B (pixel-stretch) or D (slit-shatter) warp ONLY inside localized edge/pocket zones."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.0:
+        return bgr.copy()
+    h, w = bgr.shape[:2]
+    mb = max(10, min(24, min(h, w) // 24))
+    rng = np.random.default_rng(seed + 1409)
+    active_mask = _build_localized_fracture_mask(h, w, edge_lock, locality=locality, mb=mb, rng=rng)
+
+    fallback_style = style if style in ("pixel-stretch", "slit-shatter") else "pixel-stretch"
+    warped = warp_bsod_geometry(bgr, strength=s, style=fallback_style, bg_hex=bg_hex, seed=seed)
+    out = bgr.copy()
+    out[active_mask] = warped[active_mask]
+    return out
+
+
 def apply_optical_flow_datamosh(
     curr_bgr: np.ndarray,
     prev_rendered_bgr: np.ndarray | None,
     flow: np.ndarray | None = None,
     strength: float = 0.80,
     style: str = "pixel-stretch",
+    edge_lock: np.ndarray | None = None,
+    locality: float = 0.35,
     bg_hex: str = DEFAULT_BG_HEX,
     seed: int = 42,
 ) -> np.ndarray:
-    """Apply real P-frame motion-vector Datamoshing paired with B (pixel-stretch) or D (slit-shatter).
+    """Apply localized edge-hugging MPEG P-frame Datamoshing paired with B (pixel-stretch) or D (slit-shatter).
 
-    Uses actual optical flow (fx, fy) to push/smear `prev_rendered_bgr` forward into the current frame
-    in macroblock P-frame tiles & motion corridors (genuine video datamosh!), then blends with
-    crisp pixel-stretch or slit-shatter fractures. Gracefully falls back when flow is None/zero.
+    Restricts P-frame macroblock smears, chroma bleed, and B/D stretch/shatter strictly to
+    localized edge zones & narrow fracture pockets (`locality` ~ 0.22-0.42), preserving 60-80%
+    of the live scene cleanly for uninterrupted visual continuity.
     """
     s = float(np.clip(strength, 0.0, 1.0))
     if s <= 0.0:
@@ -382,42 +459,43 @@ def apply_optical_flow_datamosh(
 
     bg_bgr = hex_to_bgr(bg_hex)
     h, w = curr_bgr.shape[:2]
+    mb = max(10, min(24, min(h, w) // 24))
     rng = np.random.default_rng(seed + 1409)
+    active_mask = _build_localized_fracture_mask(h, w, edge_lock, locality=locality, mb=mb, rng=rng)
 
     if prev_rendered_bgr is None or prev_rendered_bgr.shape != curr_bgr.shape:
-        # No previous frame available: fall back to single-frame B/D warp
         fallback_style = style if style in ("pixel-stretch", "slit-shatter") else "pixel-stretch"
-        return warp_bsod_geometry(curr_bgr, strength=s, style=fallback_style, bg_hex=bg_hex, seed=seed)
+        warped = warp_bsod_geometry(curr_bgr, strength=s, style=fallback_style, bg_hex=bg_hex, seed=seed)
+        out = curr_bgr.copy()
+        out[active_mask] = warped[active_mask]
+        return out
 
-    # Compute or use provided optical flow; amplify motion vectors into dramatic MPEG P-frame smears
     if flow is None:
         flow = compute_optical_flow(prev_rendered_bgr, curr_bgr)
 
     fx = flow[:, :, 0]
     fy = flow[:, :, 1]
-    mag = np.sqrt(fx * fx + fy * fy)
 
-    # Quantize flow onto authentic 16x16 / 24x24 MPEG macroblocks
-    mb = max(12, min(28, w // 42))
+    # Quantize flow onto authentic MPEG macroblocks
     gh, gw = max(2, h // mb), max(2, w // mb)
     fx_mb = cv2.resize(cv2.resize(fx, (gw, gh), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_NEAREST)
     fy_mb = cv2.resize(cv2.resize(fy, (gw, gh), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_NEAREST)
     mag_mb = np.sqrt(fx_mb * fx_mb + fy_mb * fy_mb)
 
-    # If flow is nearly static (still photo test), inject structured directional codec vectors
+    # For locked fixed-camera shots with subtle local motion, inject crisp directional codec vectors
     if float(np.percentile(mag_mb, 90)) < 0.40:
         yy_g, xx_g = np.mgrid[0:gh, 0:gw].astype(np.float32)
         dir_sign = 1.0 if (seed % 2 == 0) else -1.0
-        fx_grid = dir_sign * (12.0 + 18.0 * s) * (0.55 + 0.45 * np.sin(2.0 * np.pi * yy_g / max(1.0, gh / 2.4)))
-        fy_grid = (5.0 * s) * np.cos(2.0 * np.pi * xx_g / max(1.0, gw / 1.8))
+        fx_grid = dir_sign * (8.0 + 14.0 * s) * (0.55 + 0.45 * np.sin(2.0 * np.pi * yy_g / max(1.0, gh / 2.4)))
+        fy_grid = (3.5 * s) * np.cos(2.0 * np.pi * xx_g / max(1.0, gw / 1.8))
         fx_mb = cv2.resize(fx_grid.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
         fy_mb = cv2.resize(fy_grid.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
         mag_mb = np.sqrt(fx_mb * fx_mb + fy_mb * fy_mb)
 
-    # 1. Iterative P-frame bloom / melt: repeatedly advect previous framebuffer along macroblock vectors
+    # 1. Iterative P-frame bloom / melt along macroblock vectors
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    step_gain = 1.8 + 3.4 * s
-    bloom_steps = 3 if s < 0.72 else 4
+    step_gain = 1.5 + 2.6 * s
+    bloom_steps = 2 if s < 0.65 else 3
     advected = prev_rendered_bgr.copy()
     for _ in range(bloom_steps):
         advected = _remap_nearest(
@@ -427,43 +505,53 @@ def apply_optical_flow_datamosh(
             bg_bgr,
         )
 
-    # 2. Authentic MPEG 4:2:0 macroblock chroma-bleed (quantized coarse color-difference shift on mosh tiles)
-    chroma_shift = max(3, int(round(9 * s)))
+    # 2. MPEG 4:2:0 macroblock chroma-bleed (subtle coarse RGB channel shift on mosh blocks)
+    chroma_shift = max(2, int(round(7 * s)))
     adv_b = np.roll(advected[:, :, 0], -chroma_shift, axis=1)
     adv_g = advected[:, :, 1]
     adv_r = np.roll(advected[:, :, 2], chroma_shift, axis=1)
     adv_chroma = np.stack([adv_b, adv_g, adv_r], axis=-1)
 
-    # 3. Macroblock persistence mask (blocky MPEG I-frame drop pattern driven by motion magnitude)
+    # 3. Compose P-frame advected blocks STRICTLY inside `active_mask`
     block_rand = cv2.resize(rng.random((gh, gw)).astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
     motion_norm = np.clip(mag_mb / (float(np.percentile(mag_mb, 80)) + 0.4), 0.0, 1.0)
-    mosh_score = motion_norm * 0.58 + block_rand * 0.42
-    mosh_mask = (mosh_score > (0.62 - 0.42 * s))
-    chroma_mask = (mosh_score > (0.76 - 0.30 * s))
+    mosh_score = motion_norm * 0.55 + block_rand * 0.45
+    mosh_mask = active_mask & (mosh_score > (0.52 - 0.28 * s))
+    chroma_mask = active_mask & (mosh_score > (0.72 - 0.22 * s))
 
     moshed = curr_bgr.copy()
     moshed[mosh_mask] = advected[mosh_mask]
     moshed[chroma_mask] = adv_chroma[chroma_mask]
 
-    # 4. Macroblock P-frame hold-and-drag corridors (iconic datamosh directional smear bars!)
-    num_corridors = max(5, int(14 * s))
-    for _ in range(num_corridors):
-        ch = mb * int(rng.integers(1, 3))
-        y0 = int(rng.integers(0, max(1, h - ch)))
-        y1 = min(h, y0 + ch)
-        # Pick a horizontal anchor and smear a narrow column strip along local flow direction
-        x_anchor = int(rng.integers(w // 8, max(w // 8 + 2, (7 * w) // 8)))
-        span = int(rng.integers(max(mb * 2, w // 10), max(mb * 4, int(w * (0.28 + 0.25 * s)))))
-        local_fx = float(np.median(fx_mb[y0:y1, x_anchor]))
-        strip = moshed[y0:y1, x_anchor : min(w, x_anchor + 2)]
-        if local_fx >= 0:
-            x1 = min(w, x_anchor + span)
-            moshed[y0:y1, x_anchor:x1] = np.tile(strip[:, :1, :], (1, x1 - x_anchor, 1))
-        else:
-            x0 = max(0, x_anchor - span)
-            moshed[y0:y1, x0:x_anchor] = np.tile(strip[:, :1, :], (1, x_anchor - x0, 1))
+    # 4. Localized macroblock P-frame hold-and-drag corridors (anchored strictly on active edge rows!)
+    active_rows = np.where(active_mask.any(axis=1))[0]
+    num_corridors = max(2, int(round((3 + 5 * locality) * s)))
+    if active_rows.size > 0:
+        for _ in range(num_corridors):
+            ch = max(4, mb * int(rng.integers(1, 2)))
+            y0 = int(active_rows[int(rng.integers(0, active_rows.size))])
+            y0 = max(0, min(h - ch, y0))
+            y1 = min(h, y0 + ch)
+            row_xs = np.where(active_mask[y0])[0]
+            if row_xs.size == 0:
+                continue
+            x_anchor = int(row_xs[int(rng.integers(0, row_xs.size))])
+            span = int(rng.integers(max(mb * 2, w // 18), max(mb * 3, int(w * (0.12 + 0.14 * s)))))
+            local_fx = float(np.median(fx_mb[y0:y1, x_anchor]))
+            strip = moshed[y0:y1, x_anchor : min(w, x_anchor + 2)]
+            if local_fx >= 0:
+                x1 = min(w, x_anchor + span)
+                moshed[y0:y1, x_anchor:x1] = np.tile(strip[:, :1, :], (1, x1 - x_anchor, 1))
+            else:
+                x0 = max(0, x_anchor - span)
+                moshed[y0:y1, x0:x_anchor] = np.tile(strip[:, :1, :], (1, x_anchor - x0, 1))
 
-    # 5. Layer style-specific B (pixel-stretch) or D (slit-shatter) accent on top of the P-frame mosh
+    # 5. Layer style-specific B (pixel-stretch) or D (slit-shatter) accent strictly inside `active_mask`
     if style == "slit-shatter":
-        return _warp_slit_shatter(moshed, s * 0.68, bg_bgr, rng)
-    return _warp_pixel_stretch(moshed, s * 0.52, bg_bgr, rng)
+        styled = _warp_slit_shatter(moshed, s * 0.58, bg_bgr, rng)
+    else:
+        styled = _warp_pixel_stretch(moshed, s * 0.48, bg_bgr, rng)
+
+    out = curr_bgr.copy()
+    out[active_mask] = styled[active_mask]
+    return out

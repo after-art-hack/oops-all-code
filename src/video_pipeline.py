@@ -29,7 +29,11 @@ from src.bsod_bridge import render_color_to_bsod_bridge
 from src.extractors import DensityResult, build_density_map
 from src.flying_code import render_inherited_ash_peel_sequence
 from src.pixel_ascii import pixel_bsod_to_code_ascii
-from src.pixel_warp import apply_optical_flow_datamosh, compute_optical_flow, warp_bsod_geometry
+from src.pixel_warp import (
+    apply_localized_warp,
+    apply_optical_flow_datamosh,
+    compute_optical_flow,
+)
 from src.render import DEFAULT_BG_HEX, hex_to_bgr
 from src.terminal_push_finale import render_inherited_cursor_push_sequence
 from src.vscode_finale import render_bsod_code_finale
@@ -469,37 +473,45 @@ def render_video_vfx_sequence(
             lbl = f"F{i+1:03d} Act1-C: Snap Back"
 
         elif i < b_end:
+            # Stage-matched Shock 1: reality stays ~78-84% intact; ONLY localized edge zones & narrow
+            # pockets tear with RGB + BSOD edge cracks + localized B (pixel-stretch) / Datamosh!
             phase = "Act1_B_spike_pixel_stretch"
             k_sp = i - c_end
-            s_val = _bell_curve(k_sp, b_end - c_end, lo=0.50, hi=0.88)
-            bsod_f = render_color_to_bsod_bridge(
+            s_val = _bell_curve(k_sp, b_end - c_end, lo=0.42, hi=0.74)
+            stage_f = render_color_to_bsod_bridge(
                 curr_src,
-                transition=1.0,
+                transition=0.14 + 0.14 * _bell_curve(k_sp, b_end - c_end, lo=0.0, hi=1.0),
                 preset=preset,
-                edge_glitch=0.90,
+                edge_glitch=0.86,
+                early_code_scatter=0.0,
+                ascii_cell=ascii_cell,
                 bg_hex=bg_hex,
                 seed=seed + i * 19,
                 density_res=smooth_dens,
             )
             if use_datamosh:
                 frame = apply_optical_flow_datamosh(
-                    bsod_f,
+                    stage_f,
                     prev_rendered,
                     flow=flow_i,
                     strength=s_val,
                     style="pixel-stretch",
+                    edge_lock=smooth_dens.edge_lock,
+                    locality=0.25,
                     bg_hex=bg_hex,
                     seed=seed + i * 19,
                 )
             else:
-                frame = warp_bsod_geometry(
-                    bsod_f,
+                frame = apply_localized_warp(
+                    stage_f,
                     strength=s_val,
                     style="pixel-stretch",
+                    edge_lock=smooth_dens.edge_lock,
+                    locality=0.25,
                     bg_hex=bg_hex,
                     seed=seed + i * 19,
                 )
-            lbl = f"F{i+1:03d} Act1-B: Spike ({'DM' if use_datamosh else 'NoDM'})"
+            lbl = f"F{i+1:03d} Act1-B: LocalSpike ({'DM' if use_datamosh else 'NoDM'})"
 
         else:
             phase = "Act1_D_rgb_early_code"
@@ -562,48 +574,47 @@ def render_video_vfx_sequence(
         vfx_labels.append(f"F{len(vfx_frames):03d} Act2-F: Bridge {int(round(u*100))}%")
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_F_deep_bridge"})
 
-    # 2B. Sustained Shock 2 — Frame E (D slit-shatter Code+Glitch, 10f = 0.42s readable!)
+    # 2B. Stage-Matched Shock 2 — Frame E (1-bit BSOD Bridge + localized edge D slit-shatter, NO premature full-screen ASCII!)
     e_sp_start = len(vfx_frames)
-    bsod_base = render_color_to_bsod_bridge(
-        final_src,
-        transition=1.0,
-        preset=preset,
-        edge_glitch=0.92,
-        bg_hex=bg_hex,
-        seed=seed + 501,
-        density_res=final_dens,
-    )
     for k in range(n_e_spike):
-        s_val = _bell_curve(k, n_e_spike, lo=0.52, hi=0.90)
-        code_sp, _ = pixel_bsod_to_code_ascii(
-            bsod_base,
-            code_level=0.68,
-            cell_size=ascii_cell,
-            void_fill=0.35,
+        bell_u = _bell_curve(k, n_e_spike, lo=0.0, hi=1.0)
+        s_val = 0.46 + 0.34 * bell_u
+        bridge_sp = render_color_to_bsod_bridge(
+            final_src,
+            transition=0.84 + 0.12 * bell_u,
+            preset=preset,
+            edge_glitch=0.94,
+            early_code_scatter=0.82,
+            ascii_cell=ascii_cell,
             bg_hex=bg_hex,
-            seed=seed + 550 + k * 13,
+            seed=seed + 550 + (k // 2) * 13,
+            density_res=final_dens,
         )
         if use_datamosh:
             frame = apply_optical_flow_datamosh(
-                code_sp,
+                bridge_sp,
                 prev_rendered,
                 flow=last_flow,
                 strength=s_val,
                 style="slit-shatter",
+                edge_lock=final_dens.edge_lock,
+                locality=0.34,
                 bg_hex=bg_hex,
                 seed=seed + 550 + k * 13,
             )
         else:
-            frame = warp_bsod_geometry(
-                code_sp,
+            frame = apply_localized_warp(
+                bridge_sp,
                 strength=s_val,
                 style="slit-shatter",
+                edge_lock=final_dens.edge_lock,
+                locality=0.34,
                 bg_hex=bg_hex,
                 seed=seed + 550 + k * 13,
             )
         prev_rendered = frame
         vfx_frames.append(frame)
-        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: CodeSpike ({'DM' if use_datamosh else 'NoDM'})")
+        vfx_labels.append(f"F{len(vfx_frames):03d} Act2-E: 1BitSpike ({'DM' if use_datamosh else 'NoDM'})")
         timeline_entries.append({"frame": len(vfx_frames), "phase": "Act2_E_spike_slit_shatter", "datamosh": bool(use_datamosh)})
     spike_ranges.append((e_sp_start, len(vfx_frames), "Shock2_E_SlitShatter"))
 
@@ -653,7 +664,7 @@ def render_video_vfx_sequence(
         if wave_lo <= k < wave_hi:
             wk = k - wave_lo
             wlen = wave_hi - wave_lo
-            s_val = _bell_curve(wk, wlen, lo=0.42, hi=0.84)
+            s_val = _bell_curve(wk, wlen, lo=0.40, hi=0.76)
             w_style = "pixel-stretch" if wk < (wlen // 2) else "slit-shatter"
             raw_code, _ = pixel_bsod_to_code_ascii(
                 clean_bsod,
@@ -670,19 +681,23 @@ def render_video_vfx_sequence(
                     flow=last_flow,
                     strength=s_val,
                     style=w_style,
+                    edge_lock=final_dens.edge_lock,
+                    locality=0.38,
                     bg_hex=bg_hex,
                     seed=seed + 1100 + wk * 17,
                 )
             else:
-                frame = warp_bsod_geometry(
+                frame = apply_localized_warp(
                     raw_code,
                     strength=s_val,
                     style=w_style,
+                    edge_lock=final_dens.edge_lock,
+                    locality=0.38,
                     bg_hex=bg_hex,
                     seed=seed + 1100 + wk * 17,
                 )
             phase = "Act2_mid_code_BD_wave"
-            lbl = f"F{len(vfx_frames)+1:03d} Act2: Wave ({'DM' if use_datamosh else 'NoDM'})"
+            lbl = f"F{len(vfx_frames)+1:03d} Act2: LocalWave ({'DM' if use_datamosh else 'NoDM'})"
         else:
             frame, _ = pixel_bsod_to_code_ascii(
                 clean_bsod,
@@ -745,14 +760,18 @@ def render_video_vfx_sequence(
                         flow=last_flow,
                         strength=s_val,
                         style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
+                        edge_lock=final_dens.edge_lock,
+                        locality=0.36,
                         bg_hex=bg_hex,
                         seed=seed + 1700 + k * 19,
                     )
                 else:
-                    frame = warp_bsod_geometry(
+                    frame = apply_localized_warp(
                         act3_final,
                         strength=s_val,
                         style="pixel-stretch" if (k % 2 == 0) else "slit-shatter",
+                        edge_lock=final_dens.edge_lock,
+                        locality=0.36,
                         bg_hex=bg_hex,
                         seed=seed + 1700 + k * 19,
                     )
